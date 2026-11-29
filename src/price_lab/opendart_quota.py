@@ -21,7 +21,9 @@ from .research_delta_codec import _canonical, _loads, sign_control, verify_contr
 
 PATH='/contents/.github/opendart-quota.json'
 MAX_COUNT=2**63-1  # Wire bound, not an operator request allowance.
-INTERVAL=0.
+# Preserve the documented source-specific OpenDART shared pacing. Request
+# frequency is independent of the removed operator daily-volume allowance.
+INTERVAL=.5
 ENDPOINTS=frozenset(('/api/corpCode.xml','/api/fnlttMultiAcnt.json','/api/list.json',
                      '/api/fnlttSinglAcntAll.json','/api/fnlttXbrl.xml','/api/xbrlTaxonomy.json'))
 

@@ -15,7 +15,7 @@ def test_rolling_budget_pacing_and_account_binding():
     state = q.new_state(ACCOUNT, NOW)
     state, slot = q.admit(state, ACCOUNT, str(uuid.uuid4()), NOW)
     second, next_slot = q.admit(state, ACCOUNT, str(uuid.uuid4()), NOW)
-    assert next_slot == slot
+    assert next_slot-slot==timedelta(seconds=.5)
     assert len(second['reservations']) == 2
     with pytest.raises(ValueError, match='account'):
         q.admit(state, 'b'*64, str(uuid.uuid4()), NOW)

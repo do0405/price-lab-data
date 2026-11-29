@@ -23,6 +23,7 @@ from .daily_delta_transport import _api
 
 NAMESPACE='market-references'
 ASSET='market-reference.pldelta'
+DART_KINDS=frozenset(('DART_MASTER','DART_MULTI','DART_XBRL','DART_FULL'))
 
 
 def _config_targets(config):
@@ -32,8 +33,13 @@ def _config_targets(config):
     if version>=5:expected|={'capitalization_ciks','sec_primary_documents'}
     if version>=6:expected|={'price_symbols'}
     if version>=7 and 'dart_corporations' in config:expected|={'dart_corporations'}
+    if version>=7 and 'dart_full_targets' in config:expected|={'dart_full_targets'}
     if set(config)!=expected:
         raise ValueError('Market bootstrap contract mismatch')
+    full_targets=config.get('dart_full_targets',[])
+    if (not isinstance(full_targets,list) or len(full_targets)>5000 or len(set(full_targets))!=len(full_targets)):
+        raise ValueError('Bounded unique OpenDART full targets required')
+    for target in full_targets:s.task('DART_FULL',target,'2099-12-31')
     corporations=config.get('dart_corporations',[])
     if (not isinstance(corporations,list) or len(corporations)>50000 or
             any(not isinstance(c,str) or not re.fullmatch(r'[0-9]{8}',c) for c in corporations) or
@@ -177,7 +183,7 @@ def bootstrap(config_path,now=None):
                 ciks=list(dict.fromkeys(config['ciks'])),research_targets=targets,
                 depositary_attachment_ids=config.get('depositary_attachment_ids',[]),jpm_document_ids=config.get('jpm_document_ids',[]),
                 capitalization_ciks=config.get('capitalization_ciks',[]),sec_primary_documents=config.get('sec_primary_documents',[]),price_symbols=config.get('price_symbols',[]),
-                dart_corporations=config.get('dart_corporations',[]))
+                dart_corporations=config.get('dart_corporations',[]),dart_full_targets=config.get('dart_full_targets',[]))
 
 
 def _atomic(path, value):
@@ -493,6 +499,11 @@ def plan(state, bootstrap, now):
             if entity not in outstanding:
                 t=s.task('DART_MULTI',entity,through);key=s.digest(t)
                 if key not in state['checked']:pending.setdefault(key,t)
+    full_outstanding={t['entity'] for t in pending.values() if t['kind']=='DART_FULL'}
+    for entity in bootstrap.get('dart_full_targets',[]):
+        if entity not in full_outstanding:
+            t=s.task('DART_FULL',entity,through);key=s.digest(t)
+            if key not in state['checked']:pending.setdefault(key,t)
     state['pending']=list({**catalogs,**restored,**primary,**urgent,**pending}.values())
     return s.validate_state(state)
 
@@ -503,13 +514,14 @@ class Fetcher:
     def __call__(self, task):
         s.validate_task(task)
         if self.guard: self.guard()
-        if task['kind'] in ('DART_MASTER','DART_MULTI'):
+        if task['kind'] in DART_KINDS:
             from .opendart_quota import OpenDartHTTP,QuotaDeferred
             try:
                 if self._dart is None:
                     self._dart=OpenDartHTTP(api_key=self.credentials.get('OPENDART_API_KEY'),
                         token=self.credentials.get('GITHUB_TOKEN'),key=self.credentials.get('PRICE_DATA_KEY'))
-                endpoint='/api/corpCode.xml' if task['kind']=='DART_MASTER' else '/api/fnlttMultiAcnt.json'
+                endpoint={'DART_MASTER':'/api/corpCode.xml','DART_MULTI':'/api/fnlttMultiAcnt.json',
+                          'DART_FULL':'/api/fnlttSinglAcntAll.json','DART_XBRL':'/api/fnlttXbrl.xml'}[task['kind']]
                 body,_=self._dart.get(endpoint,task['params'])
                 return 200,{},body
             except QuotaDeferred:return 429,{},b''
@@ -605,13 +617,19 @@ def collect(state,bootstrap,*,max_requests=50,now=None,fetch=None,sleep=time.sle
         slot=state['cursors'].get('reference_request_slot',0)
         if canary is None and slot==4:
             dart=next((candidate for candidate in ready if candidate['kind']=='DART_MASTER'),None)
-            if dart is None:dart=next((candidate for candidate in ready if candidate['kind']=='DART_MULTI'),None)
+            if dart is None:
+                lanes=('DART_MULTI','DART_XBRL','DART_FULL');position=state['cursors'].get('dart_source_lane',0)%len(lanes)
+                for offset in range(len(lanes)):
+                    lane=(position+offset)%len(lanes)
+                    dart=next((candidate for candidate in ready if candidate['kind']==lanes[lane]),None)
+                    if dart is not None:
+                        state['cursors']['dart_source_lane']=(lane+1)%len(lanes);break
             if dart is not None:t=dart
             else:
                 t,position=_reserved_reference(ready,state['cursors'].get('reference_other_lane',0))
                 state['cursors']['reference_other_lane']=position
-        elif canary is None and slot==3 and any(candidate['kind'] in ('DART_MASTER','DART_MULTI') for candidate in ready):
-            other=[candidate for candidate in ready if candidate['kind'] not in ('DART_MASTER','DART_MULTI')]
+        elif canary is None and slot==3 and any(candidate['kind'] in DART_KINDS for candidate in ready):
+            other=[candidate for candidate in ready if candidate['kind'] not in DART_KINDS]
             if other:
                 t,position=_reserved_reference(other,state['cursors'].get('reference_other_lane',0))
                 state['cursors']['reference_other_lane']=position

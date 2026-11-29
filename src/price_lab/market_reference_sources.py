@@ -245,6 +245,18 @@ def task(kind, entity='', day='', page=0):
     elif kind=='DART_MASTER':
         if entity or day or page:raise ValueError('Fixed OpenDART corporation master required')
         url='https://opendart.fss.or.kr/api/corpCode.xml'
+    elif kind=='DART_FULL':
+        match=re.fullmatch(r'([0-9]{8}):(20[0-9]{2}):(11011|11012|11013|11014):(CFS|OFS)',entity)
+        if not match or not day or page or int(match[2])<2015 or int(match[2])>int(day[:4]):
+            raise ValueError('Exact dated OpenDART full-statement target required')
+        url='https://opendart.fss.or.kr/api/fnlttSinglAcntAll.json'
+        params=dict(corp_code=match[1],bsns_year=match[2],reprt_code=match[3],fs_div=match[4])
+    elif kind=='DART_XBRL':
+        match=re.fullmatch(r'([0-9]{8}):([0-9]{14}):(11011|11012|11013|11014)',entity)
+        if not match or not day or page:raise ValueError('Exact dated OpenDART filing target required')
+        date.fromisoformat(match[2][:4]+'-'+match[2][4:6]+'-'+match[2][6:8])
+        url='https://opendart.fss.or.kr/api/fnlttXbrl.xml'
+        params=dict(rcept_no=match[2],reprt_code=match[3])
     elif kind=='DART_MULTI':
         match=re.fullmatch(r'(20[0-9]{2}):(11011|11012|11013|11014):([0-9,]+)',entity)
         if not match or not day or page:raise ValueError('Exact dated OpenDART batch required')
@@ -588,6 +600,27 @@ def validate_response(request, body):
                not 2015<=int(row['bsns_year'])<=int(request['requested_date'][:4]) or
                row.get('reprt_code')!=request['params']['reprt_code'] for row in rows):
             raise ValueError('OpenDART batch identity mismatch')
+    elif kind=='DART_FULL':
+        value=json.loads(body)
+        if value.get('status') not in ('000','013'):raise ValueError('OpenDART full-statement status')
+        rows=value.get('list',[]) if value['status']=='000' else []
+        if not isinstance(rows,list) or len(rows)>20000:raise ValueError('OpenDART full-statement row bound')
+        for row in rows:
+            if (not isinstance(row,dict) or row.get('corp_code')!=request['params']['corp_code'] or
+                not re.fullmatch(r'20[0-9]{2}',str(row.get('bsns_year',''))) or
+                not 2015<=int(row['bsns_year'])<=int(request['requested_date'][:4]) or
+                row.get('reprt_code')!=request['params']['reprt_code']):
+                raise ValueError('OpenDART full-statement identity mismatch')
+    elif kind=='DART_XBRL':
+        if body.startswith(b'PK'):
+            from .financial_kr_pit import extract_xbrl_candidates
+            extract_xbrl_candidates(body,corp_code=request['entity'].split(':')[0])
+        else:
+            if len(body)>65536 or b'\x00' in body or re.search(br'<!\s*(?:DOCTYPE|ENTITY)\b',body,re.I):
+                raise ValueError('Unsafe OpenDART archive status')
+            try:status=ET.fromstring(body).findtext('.//status')
+            except ET.ParseError:raise ValueError('OpenDART archive response contract') from None
+            if status not in ('013','014'):raise ValueError('OpenDART archive status')
     elif kind=='YAHOO_PRICE':yahoo_quote(request,body)
     elif kind=='STOCKANALYSIS_PRICE':stockanalysis_quote(request,body)
     elif kind=='SEC_CIK_NAMES':
@@ -676,6 +709,14 @@ def validate_response(request, body):
 def discovered(request, body,*,primary=False,through=None):
     """Discover only official, narrowly scoped follow-ups; no arbitrary URL fetch."""
     kind=request['kind']; result=[]
+    if kind=='DART_MULTI':
+        for row in json.loads(body).get('list',[]):
+            corp,receipt,report=row.get('corp_code'),row.get('rcept_no'),row.get('reprt_code')
+            if not re.fullmatch('[0-9]{14}',str(receipt)):continue
+            day=receipt[:4]+'-'+receipt[4:6]+'-'+receipt[6:8]
+            child=task('DART_XBRL',f'{corp}:{receipt}:{report}',day)
+            if child not in result:result.append(child)
+        return result
     if kind in ('JPM_UNIVERSE','JPM_ACTIONS'):
         records,page=jpm_page(request,body)
         if page['hasMore']:result=[task(kind,page=request['page']+1)]

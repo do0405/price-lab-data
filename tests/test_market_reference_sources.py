@@ -5,6 +5,32 @@ import json
 import pytest
 
 
+def test_exact_dart_detail_and_archive_tasks_keep_keys_out_of_wire():
+    from price_lab import market_reference_sources as s
+    full=s.task('DART_FULL','00126380:2025:11011:CFS','2026-11-29')
+    assert full['params']==dict(corp_code='00126380',bsns_year='2025',reprt_code='11011',fs_div='CFS')
+    archive=s.task('DART_XBRL','00126380:20260310002820:11011','2026-03-10')
+    assert archive['params']==dict(rcept_no='20260310002820',reprt_code='11011')
+    assert 'crtfc_key' not in s.canonical(full)+s.canonical(archive)
+    good=dict(status='000',list=[dict(corp_code='00126380',bsns_year='2025',reprt_code='11011')])
+    s.validate_response(full,json.dumps(good).encode())
+    with pytest.raises(ValueError):s.validate_response(full,json.dumps(dict(status='000',list=[dict(good['list'][0],corp_code='00838500')])).encode())
+    for entity in ('123:2025:11011:CFS','00126380:2025:11011:other'):
+        with pytest.raises(ValueError):s.task('DART_FULL',entity,'2026-11-29')
+    for entity in ('00126380:bad:11011','00126380:20261310002820:11011'):
+        with pytest.raises(ValueError):s.task('DART_XBRL',entity,'2026-11-29')
+
+
+def test_multi_discovers_stable_exact_receipts_not_daily_archive_copies():
+    from price_lab import market_reference_sources as s
+    body=json.dumps(dict(status='000',list=[dict(corp_code='00126380',stock_code='005930',bsns_year='2025',reprt_code='11011',rcept_no='20260310002820')]*2)).encode()
+    first=s.task('DART_MULTI','2025:11011:00126380','2026-11-28')
+    second=s.task('DART_MULTI','2025:11011:00126380','2026-11-29')
+    children=s.discovered(first,body)
+    assert children==s.discovered(second,body) and len(children)==1
+    assert children[0]['kind']=='DART_XBRL' and children[0]['requested_date']=='2026-03-10'
+
+
 def test_dart_batch_contract_and_response_identity():
     from price_lab import market_reference_sources as source
     request=source.task('DART_MULTI','2025:11011:00126380,00334624','2026-11-23')
