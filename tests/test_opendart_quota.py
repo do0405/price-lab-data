@@ -15,32 +15,34 @@ def test_rolling_budget_pacing_and_account_binding():
     state = q.new_state(ACCOUNT, NOW)
     state, slot = q.admit(state, ACCOUNT, str(uuid.uuid4()), NOW)
     second, next_slot = q.admit(state, ACCOUNT, str(uuid.uuid4()), NOW)
-    assert next_slot - slot == timedelta(seconds=.5)
+    assert next_slot == slot
     assert len(second['reservations']) == 2
     with pytest.raises(ValueError, match='account'):
         q.admit(state, 'b'*64, str(uuid.uuid4()), NOW)
 
 
-def test_uncertain_reservation_is_idempotent_and_bootstrap_is_conservative():
+def test_uncertain_reservation_is_idempotent_and_first_day_has_no_operator_cap():
     state = q.new_state(ACCOUNT, NOW)
     rid = str(uuid.uuid4())
     state, slot = q.admit(state, ACCOUNT, rid, NOW)
     again, repeated_slot = q.admit(state, ACCOUNT, rid, NOW)
     assert again == state and repeated_slot == slot
-    state['buckets'] = {q._bucket(NOW):q.BOOTSTRAP_LIMIT}
-    with pytest.raises(q.QuotaDeferred):
-        q.admit(state, ACCOUNT, str(uuid.uuid4()), NOW)
+    for count in (500,19000,20000):
+        state['buckets'] = {q._bucket(NOW):count}
+        allowed,_=q.admit(state,ACCOUNT,str(uuid.uuid4()),NOW)
+        assert sum(allowed['buckets'].values())==count+1
     expired, _ = q.admit(state, ACCOUNT, str(uuid.uuid4()), NOW+timedelta(days=1, minutes=1, seconds=1))
     assert len(expired['reservations']) == 1
 
 
-def test_cooldown_and_rolling_limit_not_calendar_reset():
+def test_observed_provider_cooldown_is_retained_without_operator_volume_cap():
     state=q.new_state(ACCOUNT,NOW-timedelta(days=2))
     state['blocked_until']=(NOW+timedelta(hours=1)).isoformat()
     with pytest.raises(q.QuotaDeferred):q.admit(state,ACCOUNT,str(uuid.uuid4()),NOW)
     state['blocked_until']=None
-    state['buckets']={q._bucket(NOW-timedelta(hours=23)):q.LIMIT}
-    with pytest.raises(q.QuotaDeferred):q.admit(state,ACCOUNT,str(uuid.uuid4()),NOW)
+    state['buckets']={q._bucket(NOW-timedelta(hours=23)):20000}
+    allowed,_=q.admit(state,ACCOUNT,str(uuid.uuid4()),NOW)
+    assert sum(allowed['buckets'].values())==20001
 
 
 def test_transport_disallows_unregistered_endpoints_and_secrets_in_parameters():
@@ -103,3 +105,9 @@ def test_compaction_preserves_totals_but_bounds_retry_receipts():
     old['reservations']={str(uuid.uuid4()):NOW.isoformat() for _ in range(300)}
     upgraded=q._upgrade(old)
     assert sum(upgraded['buckets'].values())==300 and len(upgraded['reservations'])==256
+
+
+def test_actual_retry_after_is_honored_and_unspecified_wait_is_only_a_probe():
+    assert q._retry_until('120',default_seconds=60,now=NOW)==NOW+timedelta(seconds=120)
+    assert q._retry_until('Sun, 29 Nov 2026 10:30:00 GMT',default_seconds=60,now=NOW)==NOW+timedelta(minutes=30)
+    assert q._retry_until(None,default_seconds=60,now=NOW)==NOW+timedelta(seconds=60)

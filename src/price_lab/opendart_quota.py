@@ -20,9 +20,8 @@ from .daily_delta_transport import _api
 from .research_delta_codec import _canonical, _loads, sign_control, verify_control
 
 PATH='/contents/.github/opendart-quota.json'
-LIMIT=19000
-BOOTSTRAP_LIMIT=500
-INTERVAL=.5
+MAX_COUNT=2**63-1  # Wire bound, not an operator request allowance.
+INTERVAL=0.
 ENDPOINTS=frozenset(('/api/corpCode.xml','/api/fnlttMultiAcnt.json','/api/list.json',
                      '/api/fnlttSinglAcntAll.json','/api/fnlttXbrl.xml','/api/xbrlTaxonomy.json'))
 
@@ -73,7 +72,7 @@ def validate(state,account):
         instant(clock)
     for clock,count in state['buckets'].items():
         instant(clock)
-        if type(count) is not int or not 1<=count<=LIMIT:raise ValueError('Invalid quota bucket')
+        if type(count) is not int or not 1<=count<=MAX_COUNT:raise ValueError('Invalid quota bucket')
 
 
 def admit(state,account,rid,now):
@@ -87,18 +86,16 @@ def admit(state,account,rid,now):
     result=copy.deepcopy(state)
     result['reservations']={k:v for k,v in state['reservations'].items()
                             if instant(v)>now-timedelta(days=1)}
-    # Minute-end buckets conservatively retain at most an extra minute, never
-    # release quota early. Keep only recent retry IDs, not 19,000 daily receipts.
+    # Retain bounded rolling usage statistics and recent retry IDs, without
+    # an invented daily allowance. The provider's actual limits are authoritative.
     result['buckets']={k:v for k,v in state['buckets'].items() if instant(k)>now-timedelta(days=1)}
-    # The first day has unknown usage by older/external clients. Start small;
-    # an official 020 response blocks all managed clients for a full day.
-    ceiling=BOOTSTRAP_LIMIT if now<instant(state['created_at'])+timedelta(days=1) else LIMIT
-    if sum(result['buckets'].values())>=ceiling:raise QuotaDeferred('OpenDART rolling 24-hour budget exhausted')
     slot=max(now,instant(state['next_slot']))
     if slot-now>timedelta(seconds=30):raise QuotaDeferred('OpenDART account pacing queue full')
     result['reservations'][rid]=slot.isoformat()
     result['reservations']=dict(sorted(result['reservations'].items(),key=lambda x:(x[1],x[0]))[-256:])
-    bucket=_bucket(slot);result['buckets'][bucket]=result['buckets'].get(bucket,0)+1
+    bucket=_bucket(slot)
+    if result['buckets'].get(bucket,0)>=MAX_COUNT:raise ValueError('OpenDART usage counter overflow')
+    result['buckets'][bucket]=result['buckets'].get(bucket,0)+1
     result['next_slot']=(slot+timedelta(seconds=INTERVAL)).isoformat()
     result['revision']+=1
     return result,slot
@@ -180,10 +177,12 @@ class OpenDartHTTP:
                     params={**params,'crtfc_key':self._secret},timeout=(15,60),
                     allow_redirects=False,stream=True) as response:
                 if response.status_code==429:
+                    retry_until=_retry_until(response.headers.get('Retry-After'),default_seconds=60)
                     block(self._account,token=self._token,key=self._key,
-                          until=datetime.now(timezone.utc)+timedelta(days=1))
+                          until=retry_until)
                     raise QuotaDeferred('OpenDART HTTP 429 shared cooldown')
                 if response.status_code!=200:raise RuntimeError('OpenDART HTTP status '+str(response.status_code))
+                retry_after=response.headers.get('Retry-After')
                 pieces=[];size=0
                 for chunk in response.iter_content(1024*1024):
                     size+=len(chunk)
@@ -196,9 +195,24 @@ class OpenDartHTTP:
             try:status=json.loads(body).get('status')
             except (ValueError,AttributeError):status=None
             if status=='020':
-                block(self._account,token=self._token,key=self._key,until=captured+timedelta(days=1))
+                block(self._account,token=self._token,key=self._key,
+                      until=_retry_until(retry_after,default_seconds=3600,now=captured))
                 raise QuotaDeferred('OpenDART status 020 shared cooldown')
         elif body.lstrip().startswith(b'<') and re.search(br'<status>\s*020\s*</status>',body):
-            block(self._account,token=self._token,key=self._key,until=captured+timedelta(days=1))
+            block(self._account,token=self._token,key=self._key,
+                  until=_retry_until(retry_after,default_seconds=3600,now=captured))
             raise QuotaDeferred('OpenDART XML status 020 shared cooldown')
         return body,captured
+
+
+def _retry_until(value,*,default_seconds,now=None):
+    from email.utils import parsedate_to_datetime
+    now=now or datetime.now(timezone.utc)
+    if value:
+        try:
+            if re.fullmatch('[0-9]+',str(value)):
+                return now+timedelta(seconds=int(value))
+            return max(now,instant(parsedate_to_datetime(value)))
+        except (ValueError,TypeError,OverflowError):pass
+    # A bounded retry probe, not a claim that the provider resets after this wait.
+    return now+timedelta(seconds=default_seconds)
