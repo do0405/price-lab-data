@@ -291,6 +291,7 @@ def initial_state(through):
 def plan(state, bootstrap, now):
     """Resume historical work, with a daily front slice for current snapshots."""
     today=now.date().isoformat(); through=min(bootstrap['through'],(now-timedelta(days=1)).date().isoformat())
+    prior_through=state['through']
     state['through']=max(state['through'],through)
     pending={s.digest(t):t for t in state['pending']}
     if state['cursors'].get('jpm_catalog_contract',0)<3:
@@ -506,9 +507,18 @@ def plan(state, bootstrap, now):
                 t=s.task('DART_MULTI',entity,through);key=s.digest(t)
                 if key not in state['checked']:pending.setdefault(key,t)
     full_outstanding={t['entity'] for t in pending.values() if t['kind']=='DART_FULL'}
+    full_days=state['cursors'].setdefault('dart_full_target_days',{})
+    if not isinstance(full_days,dict):raise ValueError('OpenDART full backfill anchor map required')
     for entity in bootstrap.get('dart_full_targets',[]):
+        if entity not in full_days:
+            prior=next((t for t in pending.values() if t['kind']=='DART_FULL' and t['entity']==entity),None)
+            previous=s.task('DART_FULL',entity,prior_through)
+            completed=state['checked'].get(s.digest(previous),{}).get('status')=='COLLECTED'
+            full_days[entity]=prior['requested_date'] if prior else prior_through if completed else through
+        day=full_days[entity]
+        if not isinstance(day,str) or day>through:raise ValueError('Invalid OpenDART full backfill anchor')
         if entity not in full_outstanding:
-            t=s.task('DART_FULL',entity,through);key=s.digest(t)
+            t=s.task('DART_FULL',entity,day);key=s.digest(t)
             if key not in state['checked']:pending.setdefault(key,t)
     for entity in bootstrap.get('dart_filing_targets',[]):
         receipt=entity.split(':')[1]

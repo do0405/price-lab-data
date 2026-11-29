@@ -23,6 +23,27 @@ def test_retained_filing_targets_do_not_request_completed_originals_again():
     assert not any(t['kind']=='DART_XBRL' for t in state['pending'])
 
 
+def test_completed_full_backfill_is_not_refetched_when_the_calendar_advances():
+    from datetime import timedelta
+    state=p.initial_state('2026-11-23');b=bootstrap()
+    entity='00126380:2015:11011:CFS';b['dart_full_targets']=[entity]
+    original=s.task('DART_FULL',entity,'2026-11-23')
+    # Migrate a successful pre-anchor checkpoint without replaying the request.
+    state['checked'][s.digest(original)]={'status':'COLLECTED','checked_at':NOW.isoformat()}
+    b['through']='2026-11-24';p.plan(state,b,NOW+timedelta(days=1))
+    assert not any(t['kind']=='DART_FULL' for t in state['pending'])
+    assert state['cursors']['dart_full_target_days'][entity]=='2026-11-23'
+
+
+def test_pending_full_backfill_keeps_its_original_request_identity():
+    from datetime import timedelta
+    state=p.initial_state('2026-11-23');b=bootstrap();b['dart_full_targets']=['00126380:2015:11011:CFS']
+    p.plan(state,b,NOW)
+    original=next(t for t in state['pending'] if t['kind']=='DART_FULL')
+    b['through']='2026-11-24';p.plan(state,b,NOW+timedelta(days=1))
+    assert [t for t in state['pending'] if t['kind']=='DART_FULL']==[original]
+
+
 def test_dart_plan_and_fifth_slot_survive_one_request_checkpoints(monkeypatch):
     state=p.initial_state('2026-11-23');b=bootstrap();b['dart_corporations']=['00334624','00126380']
     p.plan(state,b,NOW)
