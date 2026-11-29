@@ -12,6 +12,77 @@ from test_market_reference_sources import fund_body,payload,jpm_body
 NOW=datetime(2026,11,24,tzinfo=timezone.utc)
 
 
+def test_dart_plan_and_fifth_slot_survive_one_request_checkpoints(monkeypatch):
+    state=p.initial_state('2026-11-23');b=bootstrap();b['dart_corporations']=['00334624','00126380']
+    p.plan(state,b,NOW)
+    dart=[t for t in state['pending'] if t['kind']=='DART_MULTI']
+    assert {t['entity'] for t in dart}=={'2025:11011:00126380,00334624','2026:11014:00126380,00334624'}
+    monkeypatch.setattr(p,'plan',lambda *args:None)
+    state['pending']=[s.task('CITI_NOTICE',str(n)) for n in range(1,8)]+dart
+    monkeypatch.setattr(s,'validate_response',lambda *args:None)
+    monkeypatch.setattr(s,'discovered',lambda *args:[])
+    calls=[]
+    for _ in range(5):
+        state=p.collect(state,b,now=NOW,max_requests=1,
+            fetch=lambda t:(calls.append(t['kind']) or (200,{},b'{}')),sleep=lambda _:None)['state']
+    assert calls==['CITI_NOTICE']*4+['DART_MULTI']
+
+
+def test_v7_dart_config_is_optional_and_rejects_duplicate_codes():
+    cfg=dict(version=7,ciks=[],research_targets=[],depositary_attachment_ids=[],jpm_document_ids=[],
+             capitalization_ciks=[],sec_primary_documents=[],price_symbols=[])
+    assert p._config_targets(cfg)==[]
+    assert p._config_targets({**cfg,'dart_corporations':['00126380']})==[]
+    with pytest.raises(ValueError):p._config_targets({**cfg,'dart_corporations':['00126380','00126380']})
+
+
+def test_dart_fetch_uses_shared_quota_and_never_puts_secret_in_task(monkeypatch):
+    from price_lab import opendart_quota
+    calls=[]
+    class FakeDart:
+        def __init__(self,**kwargs):calls.append(('init',kwargs))
+        def get(self,endpoint,params):
+            calls.append((endpoint,params));return b'{"status":"013"}',NOW
+    monkeypatch.setattr(opendart_quota,'OpenDartHTTP',FakeDart)
+    request=s.task('DART_MULTI','2025:11011:00126380','2026-11-23')
+    fetcher=p.Fetcher(credentials={'OPENDART_API_KEY':'private-key','GITHUB_TOKEN':'token','PRICE_DATA_KEY':'key'})
+    assert fetcher(request)==(200,{},b'{"status":"013"}')
+    assert calls[1][0]=='/api/fnlttMultiAcnt.json' and calls[1][1]==request['params']
+    assert 'private-key' not in s.canonical(request)
+    assert fetcher(s.task('DART_MASTER'))==(200,{},b'{"status":"013"}')
+    assert calls[2]==('/api/corpCode.xml',{})
+
+
+def test_dart_master_checkpoint_drives_new_corporations_without_losing_seed(monkeypatch):
+    import io,zipfile
+    body=io.BytesIO()
+    with zipfile.ZipFile(body,'w') as z:
+        z.writestr('CORPCODE.xml','<result><list><corp_code>00334624</corp_code><stock_code>005930</stock_code></list></result>')
+    state=p.initial_state('2026-11-23');state['pending']=[s.task('DART_MASTER')]
+    b=bootstrap();b['dart_corporations']=['00126380']
+    original=p.plan;monkeypatch.setattr(p,'plan',lambda *args:None)
+    result=p.collect(state,b,now=NOW,max_requests=1,fetch=lambda t:(200,{},body.getvalue()),sleep=lambda _:None)
+    assert result['state']['cursors']['dart_corporations']==['00334624']
+    assert result['records'][0]['task']['kind']=='DART_MASTER'
+    original(result['state'],b,NOW)
+    tasks=[t for t in result['state']['pending'] if t['kind']=='DART_MULTI']
+    assert len(tasks)==2 and all(t['params']['corp_code']=='00126380,00334624' for t in tasks)
+
+
+def test_dart_reservation_preserves_other_reference_lanes(monkeypatch):
+    state=p.initial_state('2026-11-23')
+    state['pending']=[s.task('CITI_NOTICE',str(n)) for n in range(1,20)] + [
+        s.task('SEC_SUBMISSIONS','0000320193'),s.task('DART_MULTI','2025:11011:00126380','2026-11-23')]
+    monkeypatch.setattr(p,'plan',lambda *args:None)
+    monkeypatch.setattr(s,'validate_response',lambda *args:None)
+    monkeypatch.setattr(s,'discovered',lambda *args:[])
+    calls=[]
+    result=p.collect(state,bootstrap(),now=NOW,max_requests=5,
+        fetch=lambda t:(calls.append(t['kind']) or (200,{},b'{}')),sleep=lambda _:None)
+    assert calls==['CITI_NOTICE']*3+['SEC_SUBMISSIONS','DART_MULTI']
+    assert result['state']['cursors']['reference_request_slot']==0
+
+
 def test_weekly_name_catalog_and_focused_primary_reports_are_not_starved():
     state=p.initial_state('2026-11-23')
     old=s.task('SEC_PRIMARY','0000000002:0000000002-26-000001:10-K:old.htm','2026-01-01')

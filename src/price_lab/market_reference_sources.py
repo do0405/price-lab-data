@@ -9,6 +9,8 @@ from html.parser import HTMLParser
 import json
 import math
 import re
+import zipfile
+import xml.etree.ElementTree as ET
 from urllib.parse import urljoin, urlsplit,parse_qs
 
 STREAM = 'market-reference-v1'
@@ -31,6 +33,36 @@ def response_limit(request):
     # other provider contracts retain their independent response limits.
     if request['kind']=='SEC_PRIMARY':return None
     return 42*1024**2 if request['kind']=='SEC_CIK_NAMES' else MAX_BODY
+
+
+def dart_listed_corporations(body):
+    """Read the one official ZIP/XML member with bounded decompression."""
+    if not isinstance(body,bytes) or not body or len(body)>MAX_BODY:raise ValueError('OpenDART master body bound')
+    try:
+        with zipfile.ZipFile(io.BytesIO(body)) as archive:
+            members=archive.infolist()
+            if (len(members)!=1 or members[0].filename!='CORPCODE.xml' or members[0].is_dir()
+                    or members[0].flag_bits&1 or members[0].file_size>64*1024**2):
+                raise ValueError('OpenDART master member contract')
+            raw=archive.read(members[0])
+        text=raw.decode('utf-8-sig')
+        if len(raw)>64*1024**2 or '\x00' in text or re.search(r'<!\s*(?:DOCTYPE|ENTITY)\b',text,re.I):
+            raise ValueError('Unsafe OpenDART XML')
+        root=ET.fromstring(text)
+        if root.tag!='result':raise ValueError('OpenDART master root contract')
+        listed=set()
+        for row in root:
+            if row.tag!='list':raise ValueError('OpenDART master row contract')
+            corp=(row.findtext('corp_code') or '').strip();stock=(row.findtext('stock_code') or '').strip()
+            if not re.fullmatch(r'[0-9]{8}',corp) or not int(corp):raise ValueError('OpenDART corporation code')
+            if stock:
+                if not re.fullmatch(r'[A-Z0-9]{6}',stock):raise ValueError('OpenDART listed stock code')
+                listed.add(corp)
+                if len(listed)>50000:raise ValueError('OpenDART listed corporation bound')
+        if not listed:raise ValueError('OpenDART listed corporations missing')
+        return sorted(listed)
+    except (zipfile.BadZipFile,ET.ParseError,RuntimeError,EOFError,UnicodeError) as error:
+        raise ValueError('Invalid OpenDART master') from error
 
 
 def sec_cik_names(body):
@@ -210,6 +242,18 @@ def task(kind, entity='', day='', page=0):
     elif kind=='NASDAQ_CAPS':
         if entity or day or page:raise ValueError('Fixed Nasdaq capitalization snapshot required')
         url='https://api.nasdaq.com/api/screener/stocks';params={'tableonly':'true','limit':'25000'}
+    elif kind=='DART_MASTER':
+        if entity or day or page:raise ValueError('Fixed OpenDART corporation master required')
+        url='https://opendart.fss.or.kr/api/corpCode.xml'
+    elif kind=='DART_MULTI':
+        match=re.fullmatch(r'(20[0-9]{2}):(11011|11012|11013|11014):([0-9,]+)',entity)
+        if not match or not day or page:raise ValueError('Exact dated OpenDART batch required')
+        codes=match[3].split(',')
+        if (int(match[1])<2015 or len(codes)>100 or not codes or
+                any(not re.fullmatch(r'[0-9]{8}',c) for c in codes) or codes!=sorted(set(codes))):
+            raise ValueError('Sorted unique OpenDART corporation codes required')
+        url='https://opendart.fss.or.kr/api/fnlttMultiAcnt.json'
+        params={'corp_code':','.join(codes),'bsns_year':match[1],'reprt_code':match[2]}
     elif kind=='YAHOO_PRICE':
         if not re.fullmatch(r'[A-Z][A-Z0-9.-]{0,19}',entity) or not day or day<'2010-01-01' or page:
             raise ValueError('Exact dated public quote target required')
@@ -531,7 +575,20 @@ def validate_response(request, body):
     limit=response_limit(request)
     if not isinstance(body,bytes) or not body or (limit is not None and len(body)>limit): raise ValueError('Reference body bound')
     kind=request['kind']
-    if kind=='YAHOO_PRICE':yahoo_quote(request,body)
+    if kind=='DART_MASTER':dart_listed_corporations(body)
+    elif kind=='DART_MULTI':
+        value=json.loads(body)
+        if not isinstance(value,dict) or value.get('status') not in ('000','013'):raise ValueError('OpenDART source status')
+        rows=value.get('list',[])
+        if not isinstance(rows,list) or (value['status']=='000' and not rows) or (value['status']=='013' and rows):
+            raise ValueError('OpenDART rows/status mismatch')
+        codes=set(request['params']['corp_code'].split(','))
+        if any(not isinstance(row,dict) or row.get('corp_code') not in codes or
+               not isinstance(row.get('bsns_year'),str) or not re.fullmatch(r'20[0-9]{2}',row['bsns_year']) or
+               not 2015<=int(row['bsns_year'])<=int(request['requested_date'][:4]) or
+               row.get('reprt_code')!=request['params']['reprt_code'] for row in rows):
+            raise ValueError('OpenDART batch identity mismatch')
+    elif kind=='YAHOO_PRICE':yahoo_quote(request,body)
     elif kind=='STOCKANALYSIS_PRICE':stockanalysis_quote(request,body)
     elif kind=='SEC_CIK_NAMES':
         if not any(sec_cik_names(body)):raise ValueError('Nonempty SEC company name directory required')

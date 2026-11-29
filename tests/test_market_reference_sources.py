@@ -5,6 +5,42 @@ import json
 import pytest
 
 
+def test_dart_batch_contract_and_response_identity():
+    from price_lab import market_reference_sources as source
+    request=source.task('DART_MULTI','2025:11011:00126380,00334624','2026-11-23')
+    assert 'crtfc_key' not in request['params']
+    good={'status':'000','list':[{'corp_code':'00126380','bsns_year':'2025','reprt_code':'11011'}]}
+    source.validate_response(request,json.dumps(good).encode())
+    source.validate_response(request,b'{"status":"013","message":"none"}')
+    for changed in ({**good['list'][0],'corp_code':'00000000'},
+                    {**good['list'][0],'reprt_code':'11014'},
+                    {**good['list'][0],'bsns_year':'2027'},
+                    {k:v for k,v in good['list'][0].items() if k!='corp_code'}):
+        with pytest.raises(ValueError):source.validate_response(request,json.dumps({'status':'000','list':[changed]}).encode())
+    for entity in ('2025:11011:00334624,00126380','2025:11011:00126380,00126380',
+                   '2025:11011:123','2014:11011:00126380'):
+        with pytest.raises(ValueError):source.task('DART_MULTI',entity,'2026-11-23')
+    with pytest.raises(ValueError):source.validate_response(request,b'{"status":"020"}')
+    prior={**good['list'][0],'bsns_year':'2024'}
+    source.validate_response(request,json.dumps({'status':'000','list':[prior]}).encode())
+
+
+def test_dart_master_bounded_zip_and_no_unsafe_xml():
+    import io,zipfile
+    from price_lab import market_reference_sources as source
+    def zipped(xml,name='CORPCODE.xml'):
+        output=io.BytesIO()
+        with zipfile.ZipFile(output,'w',zipfile.ZIP_DEFLATED) as z:z.writestr(name,xml)
+        return output.getvalue()
+    xml=b'<result><list><corp_code>00126380</corp_code><stock_code>005930</stock_code></list><list><corp_code>00334624</corp_code><stock_code> </stock_code></list></result>'
+    request=source.task('DART_MASTER')
+    assert source.dart_listed_corporations(zipped(xml))==['00126380']
+    source.validate_response(request,zipped(xml))
+    for invalid in (zipped(xml,'other.xml'),zipped(b'<!DOCTYPE result><result/>'),
+                    zipped(xml.replace(b'005930',b'ABC93!')),b'not zip'):
+        with pytest.raises(ValueError):source.validate_response(request,invalid)
+
+
 def test_current_us_market_sources_have_fixed_bounded_contracts():
     from price_lab import market_reference_sources as source
     body=b'Symbol|Security Name|ETF|Test Issue\nABC|ABC Common Stock|N|N\nFile Creation Time: 1126202610:00|||\n'

@@ -12,7 +12,7 @@ on:
       source_scope:
         description: Collect all references, SEC evidence, or gap prices and issuer names
         type: choice
-        options: ['all', 'sec', 'gaps']
+        options: ['all', 'sec', 'gaps', 'dart']
         default: 'all'
 permissions:
   contents: read
@@ -37,11 +37,12 @@ jobs:
           cache-dependency-path: requirements-delta.txt
       - run: python -m pip install -r requirements-delta.txt
       - name: Validate source contracts, checkpoint resume and cloud isolation
-        run: python -m pytest tests/test_market_reference_sources.py tests/test_market_reference_pipeline.py tests/test_research_ownership.py -q
+        run: python -m pytest tests/test_market_reference_sources.py tests/test_market_reference_pipeline.py tests/test_research_ownership.py tests/test_opendart_quota.py -q
       - name: Collect and publish authenticated encrypted reference increments
         env:
           KRX_API_KEY: ${{ secrets.KRX_API_KEY }}
           SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+          OPENDART_API_KEY: ${{ secrets.OPENDART_API_KEY }}
           PRICE_DATA_KEY: ${{ secrets.PRICE_DATA_KEY }}
           GITHUB_TOKEN: ${{ github.token }}
           COLLECTION_SECONDS: ${{ inputs.seconds || '1200' }}

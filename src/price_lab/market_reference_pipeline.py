@@ -27,12 +27,18 @@ ASSET='market-reference.pldelta'
 
 def _config_targets(config):
     version=config.get('version')
-    if type(version) is not int or version not in (1,2,3,4,5,6):raise ValueError('Market bootstrap contract mismatch')
+    if type(version) is not int or version not in (1,2,3,4,5,6,7):raise ValueError('Market bootstrap contract mismatch')
     expected={'version','ciks'}|({'research_targets'} if version>=2 else set())|({'depositary_attachment_ids'} if version>=3 else set())|({'jpm_document_ids'} if version>=4 else set())
     if version>=5:expected|={'capitalization_ciks','sec_primary_documents'}
     if version>=6:expected|={'price_symbols'}
+    if version>=7 and 'dart_corporations' in config:expected|={'dart_corporations'}
     if set(config)!=expected:
         raise ValueError('Market bootstrap contract mismatch')
+    corporations=config.get('dart_corporations',[])
+    if (not isinstance(corporations,list) or len(corporations)>50000 or
+            any(not isinstance(c,str) or not re.fullmatch(r'[0-9]{8}',c) for c in corporations) or
+            len(set(corporations))!=len(corporations)):
+        raise ValueError('Bounded unique OpenDART corporation codes required')
     symbols=config.get('price_symbols',[])
     if not isinstance(symbols,list) or len(symbols)>1000 or len(set(symbols))!=len(symbols):raise ValueError('Bounded unique price symbols required')
     for symbol in symbols:s.task('YAHOO_PRICE',symbol,'2026-01-01')
@@ -71,7 +77,7 @@ def _config_targets(config):
 def enqueue_price_symbols(config_path,symbols):
     path=Path(config_path);config=json.loads(path.read_text(encoding='utf-8'));_config_targets(config)
     merged=list(dict.fromkeys([*config.get('price_symbols',[]),*symbols]))
-    updated={**config,'version':6,'price_symbols':merged}
+    updated={**config,'version':max(6,config['version']),'price_symbols':merged}
     for field in ('research_targets','depositary_attachment_ids','jpm_document_ids','capitalization_ciks','sec_primary_documents'):updated.setdefault(field,[])
     _config_targets(updated)
     if updated==config:return dict(status='UNCHANGED',symbols=len(merged),added=0)
@@ -170,7 +176,8 @@ def bootstrap(config_path,now=None):
     return dict(through=through,kr_sessions=kr,us_month_ends=list(months.values()),
                 ciks=list(dict.fromkeys(config['ciks'])),research_targets=targets,
                 depositary_attachment_ids=config.get('depositary_attachment_ids',[]),jpm_document_ids=config.get('jpm_document_ids',[]),
-                capitalization_ciks=config.get('capitalization_ciks',[]),sec_primary_documents=config.get('sec_primary_documents',[]),price_symbols=config.get('price_symbols',[]))
+                capitalization_ciks=config.get('capitalization_ciks',[]),sec_primary_documents=config.get('sec_primary_documents',[]),price_symbols=config.get('price_symbols',[]),
+                dart_corporations=config.get('dart_corporations',[]))
 
 
 def _atomic(path, value):
@@ -385,6 +392,7 @@ def plan(state, bootstrap, now):
         if key not in state['checked'] or (refresh and checked.get('checked_at','')<(now-timedelta(days=interval)).isoformat()): pending.setdefault(key,t)
     add(s.task('SEC_CIK_NAMES'),refresh=True)
     add(s.task('SEC_FUND_MAP'),refresh=True)
+    if 'dart_corporations' in bootstrap:add(s.task('DART_MASTER'),refresh=True)
     window=today+f'T{now.hour//6*6:02d}'
     if state['cursors'].get('current_window')!=window:
         current=[s.task('FUND_LATEST',f) for f in s.FUNDS]
@@ -463,16 +471,49 @@ def plan(state, bootstrap, now):
             if key not in state['checked']:pending.setdefault(key,t)
     catalogs={k:t for kind in ('SEC_CIK_NAMES','SEC_FUND_MAP') for k,t in pending.items() if t['kind']==kind}
     restored={k:t for k,t in pending.items() if state['checked'].get(k,{}).get('status')=='RECHECK_AFTER_DOCUMENT_SIZE_LIMIT_REMOVAL'}
+    observed=state['cursors'].get('dart_corporations',[])
+    seeded=bootstrap.get('dart_corporations',[])
+    for values in (observed,seeded):
+        if (not isinstance(values,list) or len(values)>50000 or
+                any(not isinstance(c,str) or not re.fullmatch(r'[0-9]{8}',c) for c in values) or
+                len(set(values))!=len(values)):
+            raise ValueError('Bounded unique OpenDART corporation codes required')
+    corporations=sorted(set(seeded)|set(observed))
+    if len(corporations)>50000:raise ValueError('OpenDART corporation union bound')
+    year=int(through[:4]);month=int(through[5:7]);day=int(through[8:10])
+    # These are source requests, not inferred fiscal period end dates. Empty
+    # and late filings stay visible as source outcomes.
+    latest='11014' if (month,day)>=(11,15) else '11012' if (month,day)>=(8,15) else '11013'
+    periods=[(year-1,'11011'),(year,latest)]
+    outstanding={t['entity'] for t in pending.values() if t['kind']=='DART_MULTI'}
+    for first in range(0,len(corporations),100):
+        batch=','.join(corporations[first:first+100])
+        for fiscal,report in periods:
+            entity=f'{fiscal}:{report}:{batch}'
+            if entity not in outstanding:
+                t=s.task('DART_MULTI',entity,through);key=s.digest(t)
+                if key not in state['checked']:pending.setdefault(key,t)
     state['pending']=list({**catalogs,**restored,**primary,**urgent,**pending}.values())
     return s.validate_state(state)
 
 
 class Fetcher:
     def __init__(self, *, credentials=None, guard=None):
-        self.session=requests.Session(); self.credentials=credentials or os.environ; self.guard=guard
+        self.session=requests.Session(); self.credentials=credentials or os.environ; self.guard=guard; self._dart=None
     def __call__(self, task):
         s.validate_task(task)
         if self.guard: self.guard()
+        if task['kind'] in ('DART_MASTER','DART_MULTI'):
+            from .opendart_quota import OpenDartHTTP,QuotaDeferred
+            try:
+                if self._dart is None:
+                    self._dart=OpenDartHTTP(api_key=self.credentials.get('OPENDART_API_KEY'),
+                        token=self.credentials.get('GITHUB_TOKEN'),key=self.credentials.get('PRICE_DATA_KEY'))
+                endpoint='/api/corpCode.xml' if task['kind']=='DART_MASTER' else '/api/fnlttMultiAcnt.json'
+                body,_=self._dart.get(endpoint,task['params'])
+                return 200,{},body
+            except QuotaDeferred:return 429,{},b''
+            except (ValueError,RuntimeError,OSError):return 0,{'X-PriceLab-Reason':'TRANSPORT_UNAVAILABLE'},b''
         headers={'User-Agent':'PriceLab public reference research (https://github.com/do0405/price-lab-data)'}
         if task['kind'].startswith('SEC_'):
             identity=s.sec_request_identity(self.credentials.get('SEC_USER_AGENT') or os.environ.get('SEC_USER_AGENT'))
@@ -563,8 +604,17 @@ def collect(state,bootstrap,*,max_requests=50,now=None,fetch=None,sleep=time.sle
         # not monopolize it while SEC, OTC or depositary evidence is ready.
         slot=state['cursors'].get('reference_request_slot',0)
         if canary is None and slot==4:
-            t,position=_reserved_reference(ready,state['cursors'].get('reference_other_lane',0))
-            state['cursors']['reference_other_lane']=position
+            dart=next((candidate for candidate in ready if candidate['kind']=='DART_MASTER'),None)
+            if dart is None:dart=next((candidate for candidate in ready if candidate['kind']=='DART_MULTI'),None)
+            if dart is not None:t=dart
+            else:
+                t,position=_reserved_reference(ready,state['cursors'].get('reference_other_lane',0))
+                state['cursors']['reference_other_lane']=position
+        elif canary is None and slot==3 and any(candidate['kind'] in ('DART_MASTER','DART_MULTI') for candidate in ready):
+            other=[candidate for candidate in ready if candidate['kind'] not in ('DART_MASTER','DART_MULTI')]
+            if other:
+                t,position=_reserved_reference(other,state['cursors'].get('reference_other_lane',0))
+                state['cursors']['reference_other_lane']=position
         elif t['kind'] in ('CITI_NOTICE','CITI_ATTACHMENT'):
             preferred='CITI_NOTICE' if slot==0 else 'CITI_ATTACHMENT'
             t=next((candidate for candidate in ready if candidate['kind']==preferred),t)
@@ -605,6 +655,7 @@ def collect(state,bootstrap,*,max_requests=50,now=None,fetch=None,sleep=time.sle
                     state['cursors'].setdefault('secondary_price_quote_checks',{})[t['entity']]=dict(retry_at=(now+timedelta(days=30)).isoformat(),status=reason)
         else:
             state['cooldowns'].pop(host,None)
+            if t['kind']=='DART_MASTER':state['cursors']['dart_corporations']=s.dart_listed_corporations(body)
             if t['kind']=='YAHOO_PRICE':
                 state['cursors'].setdefault('price_quote_checks',{})[t['entity']]=dict(retry_at=(now+timedelta(days=7)).isoformat(),status='COLLECTED')
             if t['kind']=='STOCKANALYSIS_PRICE':
