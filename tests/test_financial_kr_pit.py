@@ -39,6 +39,18 @@ def test_neutral_extraction_keeps_dimensions_exact_value_and_unknown_scope():
     assert extract_xbrl_candidates(_zip(spoof),corp_code='00126380')[0]['scope']=='unknown'
 
 
+def test_legacy_iasb_scope_is_exact_and_bare_share_eps_keeps_unit_unknown():
+    old=XML.replace(b'https://xbrl.ifrs.org/taxonomy/2024-03-27/ifrs-full',
+                    b'http://xbrl.iasb.org/taxonomy/2010-04-30/ifrs')
+    facts=extract_xbrl_candidates(_zip(old),corp_code='00126380')
+    assert facts[0]['scope']=='consolidated'
+    bare=old.replace(b'<xbrli:divide><xbrli:unitNumerator><xbrli:measure>iso4217:KRW</xbrli:measure></xbrli:unitNumerator><xbrli:unitDenominator><xbrli:measure>xbrli:shares</xbrli:measure></xbrli:unitDenominator></xbrli:divide>',
+                     b'<xbrli:measure>shares</xbrli:measure>')
+    assert extract_xbrl_candidates(_zip(bare),corp_code='00126380')[0]['unit'] is None
+    spoof=old.replace(b'http://xbrl.iasb.org/',b'http://evil.test/xbrl.iasb.org/')
+    assert extract_xbrl_candidates(_zip(spoof),corp_code='00126380')[0]['scope']=='unknown'
+
+
 @pytest.mark.parametrize('body',[_zip(b'<!DOCTYPE x [<!ENTITY a "x">]><x/>'),_zip(XML,'../instance.xbrl'),b'not zip'])
 def test_extraction_rejects_unsafe_archive(body):
     with pytest.raises(ValueError):extract_xbrl_candidates(body,corp_code='00126380')

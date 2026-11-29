@@ -16,6 +16,7 @@ _X='http://www.xbrl.org/2003/instance'
 _D='http://xbrl.org/2006/xbrldi'
 _ISO='http://www.xbrl.org/2003/iso4217'
 _ENTITY_SCHEME='http://dart.fss.or.kr/ifrs/CIK'
+LEGACY_IFRS_NAMESPACE='http://xbrl.iasb.org/taxonomy/2010-04-30/ifrs'
 _MAX=64*1024*1024
 
 
@@ -85,7 +86,8 @@ def extract_xbrl_candidates(body, *, corp_code):
             dims[axis]=value
         if ambiguous:contexts[key]=None;continue
         axes=[axis for axis in dims if axis.endswith('}ConsolidatedAndSeparateFinancialStatementsAxis')
-              and axis.startswith(('{https://xbrl.ifrs.org/taxonomy/','{http://xbrl.ifrs.org/taxonomy/'))]
+              and (axis.startswith(('{https://xbrl.ifrs.org/taxonomy/','{http://xbrl.ifrs.org/taxonomy/'))
+                   or axis=='{'+LEGACY_IFRS_NAMESPACE+'}ConsolidatedAndSeparateFinancialStatementsAxis')]
         scope='unknown'
         if len(axes)==1:
             axis=axes[0];value=dims[axis]
