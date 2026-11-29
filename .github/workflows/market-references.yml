@@ -12,7 +12,7 @@ on:
       source_scope:
         description: Collect all references, SEC evidence, or gap prices and issuer names
         type: choice
-        options: ['all', 'sec', 'gaps', 'dart']
+        options: ['all', 'sec', 'gaps', 'dart', 'dart-details']
         default: 'all'
 permissions:
   contents: read

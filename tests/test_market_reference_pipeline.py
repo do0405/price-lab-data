@@ -12,6 +12,17 @@ from test_market_reference_sources import fund_body,payload,jpm_body
 NOW=datetime(2026,11,24,tzinfo=timezone.utc)
 
 
+def test_retained_filing_targets_do_not_request_completed_originals_again():
+    state=p.initial_state('2026-11-23');b=bootstrap()
+    b['dart_filing_targets']=['00126380:20260310002820:11011']
+    p.plan(state,b,NOW)
+    archive=next(t for t in state['pending'] if t['kind']=='DART_XBRL')
+    state['checked'][s.digest(archive)]={'status':'COLLECTED','retry_at':'2099-01-01T00:00:00+00:00'}
+    state['pending']=[t for t in state['pending'] if t['kind']!='DART_XBRL']
+    p.plan(state,b,NOW)
+    assert not any(t['kind']=='DART_XBRL' for t in state['pending'])
+
+
 def test_dart_plan_and_fifth_slot_survive_one_request_checkpoints(monkeypatch):
     state=p.initial_state('2026-11-23');b=bootstrap();b['dart_corporations']=['00334624','00126380']
     p.plan(state,b,NOW)

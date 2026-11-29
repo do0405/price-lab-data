@@ -34,12 +34,17 @@ def _config_targets(config):
     if version>=6:expected|={'price_symbols'}
     if version>=7 and 'dart_corporations' in config:expected|={'dart_corporations'}
     if version>=7 and 'dart_full_targets' in config:expected|={'dart_full_targets'}
+    if version>=7 and 'dart_filing_targets' in config:expected|={'dart_filing_targets'}
     if set(config)!=expected:
         raise ValueError('Market bootstrap contract mismatch')
     full_targets=config.get('dart_full_targets',[])
     if (not isinstance(full_targets,list) or len(full_targets)>5000 or len(set(full_targets))!=len(full_targets)):
         raise ValueError('Bounded unique OpenDART full targets required')
     for target in full_targets:s.task('DART_FULL',target,'2099-12-31')
+    filings=config.get('dart_filing_targets',[])
+    if not isinstance(filings,list) or len(filings)>5000 or len(set(filings))!=len(filings):
+        raise ValueError('Bounded unique OpenDART filing targets required')
+    for target in filings:s.task('DART_XBRL',target,'2099-12-31')
     corporations=config.get('dart_corporations',[])
     if (not isinstance(corporations,list) or len(corporations)>50000 or
             any(not isinstance(c,str) or not re.fullmatch(r'[0-9]{8}',c) for c in corporations) or
@@ -183,7 +188,8 @@ def bootstrap(config_path,now=None):
                 ciks=list(dict.fromkeys(config['ciks'])),research_targets=targets,
                 depositary_attachment_ids=config.get('depositary_attachment_ids',[]),jpm_document_ids=config.get('jpm_document_ids',[]),
                 capitalization_ciks=config.get('capitalization_ciks',[]),sec_primary_documents=config.get('sec_primary_documents',[]),price_symbols=config.get('price_symbols',[]),
-                dart_corporations=config.get('dart_corporations',[]),dart_full_targets=config.get('dart_full_targets',[]))
+                dart_corporations=config.get('dart_corporations',[]),dart_full_targets=config.get('dart_full_targets',[]),
+                dart_filing_targets=config.get('dart_filing_targets',[]))
 
 
 def _atomic(path, value):
@@ -504,6 +510,11 @@ def plan(state, bootstrap, now):
         if entity not in full_outstanding:
             t=s.task('DART_FULL',entity,through);key=s.digest(t)
             if key not in state['checked']:pending.setdefault(key,t)
+    for entity in bootstrap.get('dart_filing_targets',[]):
+        receipt=entity.split(':')[1]
+        day=receipt[:4]+'-'+receipt[4:6]+'-'+receipt[6:8]
+        t=s.task('DART_XBRL',entity,day);key=s.digest(t)
+        if key not in state['checked']:pending.setdefault(key,t)
     state['pending']=list({**catalogs,**restored,**primary,**urgent,**pending}.values())
     return s.validate_state(state)
 
