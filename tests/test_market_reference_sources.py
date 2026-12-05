@@ -5,6 +5,19 @@ import json
 import pytest
 
 
+def test_reference_state_reports_queue_and_byte_limits_separately(monkeypatch):
+    from price_lab import market_reference_sources as s, market_reference_pipeline as p
+    state = p.initial_state('2026-11-23')
+    monkeypatch.setattr(s, 'MAX_PENDING_TASKS', 1)
+    state['pending'] = [s.task('CITI_ATTACHMENT', '1'), s.task('CITI_ATTACHMENT', '2')]
+    with pytest.raises(ValueError, match='Reference pending task count bound'):
+        s.validate_state(state)
+    state['pending'] = []
+    monkeypatch.setattr(s, 'MAX_STATE_BYTES', 1)
+    with pytest.raises(ValueError, match='Reference state byte bound'):
+        s.validate_state(state)
+
+
 def test_exact_dart_detail_and_archive_tasks_keep_keys_out_of_wire():
     from price_lab import market_reference_sources as s
     full=s.task('DART_FULL','00126380:2025:11011:CFS','2026-11-29')

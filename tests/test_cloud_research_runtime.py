@@ -12,7 +12,9 @@ def script():
 def test_actual_start_guard_preserves_price_window():
     p=script()
     assert p.price_window(datetime(2026,10,15,11,37,tzinfo=timezone.utc))
-    assert p.price_window(datetime(2026,10,15,23,37,tzinfo=timezone.utc))
+    assert p.price_window(datetime(2026,10,15,1,30,tzinfo=timezone.utc))
+    assert p.price_window(datetime(2026,10,15,6,37,tzinfo=timezone.utc))
+    assert not p.price_window(datetime(2026,10,15,23,37,tzinfo=timezone.utc))
     assert not p.price_window(datetime(2026,10,15,16,0,tzinfo=timezone.utc))
 
 

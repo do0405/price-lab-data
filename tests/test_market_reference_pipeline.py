@@ -584,6 +584,75 @@ def bootstrap():
     return dict(through='2026-11-23',kr_sessions=['2010-01-04','2026-11-23'],us_month_ends=['2010-01-29','2026-10-30'],ciks=['0000320193'])
 
 
+def test_saturated_reference_queue_collects_existing_work_before_new_plans(monkeypatch):
+    monkeypatch.setattr(s, 'MAX_PENDING_TASKS', 3)
+    monkeypatch.setattr(s, 'validate_response', lambda *args: None)
+    monkeypatch.setattr(s, 'discovered', lambda *args, **kwargs: [])
+    state = p.initial_state('2026-11-23')
+    original = [s.task('CITI_ATTACHMENT', str(n)) for n in range(9001, 9004)]
+    state['pending'] = original
+    calls = []
+    result = p.collect(state, bootstrap(), now=NOW, max_requests=1,
+        fetch=lambda task: (calls.append(task) or (200, {}, b'fixture')), sleep=lambda _: None)
+    assert result['requests'] == 1 and calls[0] in original
+    assert len(result['state']['pending']) <= 3
+    assert {s.digest(t) for t in original if t != calls[0]} <= {s.digest(t) for t in result['state']['pending']}
+    assert state['pending'] == original, 'The authenticated predecessor stays untouched'
+    s.validate_state(result['state'])
+
+
+def test_planner_does_not_advance_a_category_until_its_tasks_fit(monkeypatch):
+    state = p.initial_state('2026-11-23')
+    p.plan(state, bootstrap(), NOW)
+    state['checked'] = {s.digest(t): dict(status='COLLECTED', checked_at=NOW.isoformat()) for t in state['pending']}
+    state['pending'] = [s.task('CITI_ATTACHMENT', str(n)) for n in range(9001, 9005)]
+    state['cursors']['sec'] = 0
+    for kind in ('SEC_SUBMISSIONS', 'SEC_FACTS'):
+        state['checked'].pop(s.digest(s.task(kind, '0000320193')), None)
+    monkeypatch.setattr(s, 'MAX_PENDING_TASKS', 4)
+    p.plan(state, bootstrap(), NOW)
+    assert state['cursors']['sec'] == 0
+    assert len(state['pending']) == 4
+    state['pending'] = []
+    p.plan(state, bootstrap(), NOW)
+    assert {'SEC_SUBMISSIONS', 'SEC_FACTS'} <= {t['kind'] for t in state['pending']}
+    assert state['cursors']['sec'] == 1
+
+
+def test_discovered_overflow_is_checkpointed_then_admitted_without_refetch(tmp_path,monkeypatch):
+    original_plan = p.plan
+    monkeypatch.setattr(s, 'MAX_PENDING_TASKS', 3)
+    monkeypatch.setattr(p, 'plan', lambda *args: None)
+    monkeypatch.setattr(s, 'validate_response', lambda *args: None)
+    children = [s.task('CITI_ATTACHMENT', str(n)) for n in range(9100, 9104)]
+    monkeypatch.setattr(s, 'discovered', lambda *args, **kwargs: children)
+    parent = s.task('SEC_SUBMISSIONS', '0000320193')
+    state = p.initial_state('2026-11-23')
+    state['pending'] = [parent, s.task('CITI_ATTACHMENT', '9001'), s.task('CITI_ATTACHMENT', '9002')]
+    calls = []
+    result = p.collect(state, bootstrap(), now=NOW, max_requests=1, source_kinds=['SEC_SUBMISSIONS'],
+        fetch=lambda task: (calls.append(task) or (200, {}, b'fixture')), sleep=lambda _: None)
+    saved = result['state']
+    assert calls == [parent] and len(result['records']) == 1
+    deferred = saved['cursors']['deferred_discovery']
+    assert len(saved['pending']) == 3 and len(deferred) == 3
+    assert {s.digest(t) for t in children} <= {s.digest(t) for t in saved['pending'] + deferred}
+    s.validate_state(saved)
+    from price_lab.research_delta_codec import seal_package,open_package
+    checkpoint=dict(schema='research-delta-v1',stream_id=s.STREAM,sequence=1,previous_package_sha256=None,
+        bootstrap_anchor_sha256=s.ANCHOR,collected_at=NOW.isoformat(),records=result['records'],state=saved)
+    path=tmp_path/'checkpoint.pldelta'
+    seal_package(checkpoint,path,b'x'*32)
+    saved=open_package(path,b'x'*32)['state']
+    assert saved['cursors']['deferred_discovery']==deferred
+    saved['pending'] = []
+    monkeypatch.setattr(p, 'plan', original_plan)
+    p.plan(saved, bootstrap(), NOW)
+    assert saved['pending'] == deferred
+    assert not saved['cursors'].get('deferred_discovery')
+    assert s.digest(parent) in saved['checked'] and calls == [parent]
+
+
 def test_403_is_a_checkpointed_host_cooldown_not_empty_success():
     state=p.initial_state('2026-11-23'); calls=[]
     def fetch(t): calls.append(t); return 403,{},b'denied'

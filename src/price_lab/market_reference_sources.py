@@ -26,6 +26,8 @@ NASDAQ_DIRECTORIES={'nasdaq':'https://www.nasdaqtrader.com/dynamic/SymDir/nasdaq
 LSEG = 'https://www.lseg.com/content/lseg/en_us/ftse-russell/index-resources/notices/jcr:content/root/container/page_content_region/page-content-region/section/section-fw/index_announcements_.indexannouncement.json'
 MAX_BODY = 28 * 1024**2
 MAX_PACKAGE_BYTES = 100 * 1024**2
+MAX_PENDING_TASKS = 5000
+MAX_STATE_BYTES = 32 * 1024**2
 
 
 def response_limit(request):
@@ -821,6 +823,10 @@ def validate_state(state):
     date.fromisoformat(state['through'])
     for key in ('cursors','seen','checked','cooldowns','requests'):
         if not isinstance(state[key],dict): raise ValueError('Reference map required')
-    for request in state['pending']: validate_task(request)
-    if len(state['pending'])>5000 or len(canonical(state).encode())>32*1024**2: raise ValueError('Reference state bound')
+    if not isinstance(state['pending'],list):raise ValueError('Reference pending task list required')
+    if len(state['pending'])>MAX_PENDING_TASKS:raise ValueError('Reference pending task count bound')
+    if len(canonical(state).encode())>MAX_STATE_BYTES:raise ValueError('Reference state byte bound')
+    deferred=state['cursors'].get('deferred_discovery',[])
+    if not isinstance(deferred,list):raise ValueError('Reference deferred discovery list required')
+    for request in state['pending']+deferred: validate_task(request)
     return state

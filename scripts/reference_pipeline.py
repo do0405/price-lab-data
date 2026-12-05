@@ -8,16 +8,11 @@ from pathlib import Path
 import sys
 import time
 import uuid
-from zoneinfo import ZoneInfo
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'src'))
+from price_lab.price_schedule import price_window
 MAX_COLLECTION_SECONDS=330*60
-
-
-def price_window(now):
-    ny=now.astimezone(ZoneInfo('America/New_York'));kr=now.astimezone(ZoneInfo('Asia/Seoul'))
-    return 19*60+27<=ny.hour*60+ny.minute<20*60+7 or 20*60+27<=kr.hour*60+kr.minute<21*60+7
 
 
 def continuation_ready(state,now):
