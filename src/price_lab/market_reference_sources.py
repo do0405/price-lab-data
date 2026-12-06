@@ -2,7 +2,7 @@
 import base64
 import csv
 from decimal import Decimal,InvalidOperation
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import hashlib
 import io
 from html.parser import HTMLParser
@@ -14,12 +14,21 @@ import xml.etree.ElementTree as ET
 from urllib.parse import urljoin, urlsplit,parse_qs
 
 STREAM = 'market-reference-v1'
+KIND_DAILY_POLICY = 'kind-daily-observation-v1'
+KST = timezone(timedelta(hours=9))
+
+
+def kind_observation_day(retrieved_at):
+    return datetime.fromisoformat(retrieved_at).astimezone(KST).date().isoformat()
+
 ANCHOR = hashlib.sha256(b'official-market-reference-plan-v1').hexdigest()
 FUNDS = {'IVV': (239726, 'SP500', 'us-ishares', 'en_US'),
          'IWB': (239707, 'RUSSELL1000', 'us-ishares', 'en_US'),
          'IWM': (239710, 'RUSSELL2000', 'us-ishares', 'en_US'),
          'IWV': (239714, 'RUSSELL3000', 'us-ishares', 'en_US'),
          'CNDX': (253741, 'NASDAQ100', 'uk', 'en_GB')}
+KODEX_FUNDS={'KODEX200':('2ETF01','KOSPI200','2002-10-14'),
+             'KODEX150':('2ETF54','KOSDAQ150','2015-10-01')}
 ISHARES = 'https://www.ishares.com/varnish-api/blk-one01-product-data/product-data/api/v2/get-product-data'
 NASDAQ_DIRECTORIES={'nasdaq':'https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt',
                     'other':'https://www.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt'}
@@ -215,6 +224,13 @@ def task(kind, entity='', day='', page=0):
         if kind == 'FUND':
             if not day: raise ValueError('Historical fund date required')
             params['asOfDate'] = day.replace('-', '')
+    elif kind == 'KODEX_PCF':
+        product,_,first=KODEX_FUNDS[entity]
+        if not day or day<first or page not in (0,1):raise ValueError('Dated KODEX portfolio required')
+        # Keep the legacy mobile task identity valid in signed retained packages.
+        host='www.samsungfund.com' if page==1 else 'm.samsungfund.com'
+        url=f'https://{host}/api/v1/kodex/product-pdf/{product}.do'
+        params=dict(gijunYMD=day.replace('-','.'))
     elif kind == 'KIND_INDUSTRY':
         url = 'https://kind.krx.co.kr/corpgeneral/corpList.do'
         params = dict(method='download', searchType='13')
@@ -399,6 +415,32 @@ def html(body):
     try: text=body.decode('utf-8-sig')
     except UnicodeDecodeError: text=body.decode('cp949')
     parser=Tables(); parser.feed(text); return parser
+
+
+def kodex_holdings(body,request):
+    pdf=json.loads(body).get('pdf')
+    if not isinstance(pdf,dict) or pdf.get('gijunYMD')!=request['requested_date'].replace('-',''):
+        raise ValueError('KODEX holdings date mismatch')
+    rows=pdf.get('list')
+    if (not isinstance(rows,list) or not 1<=len(rows)<=400 or pdf.get('nowCnt')!=len(rows)
+            or pdf.get('totalCnt')!=len(rows)):
+        raise ValueError('Incomplete KODEX portfolio response')
+    holdings=[];seen=set()
+    for i,row in enumerate(rows):
+        if not isinstance(row,dict):raise ValueError('Invalid KODEX portfolio row')
+        identifier=row.get('itmNo')
+        if not isinstance(identifier,str):continue
+        isin=identifier if re.fullmatch(r'KR7[A-Z0-9]{8}[0-9]',identifier) else None
+        symbol=isin[3:9] if isin else identifier
+        if not re.fullmatch(r'[0-9][A-Z0-9]{5}',symbol):continue
+        if symbol in seen:raise ValueError('Duplicate KODEX holding identity')
+        seen.add(symbol)
+        try:weight=float(row.get('ratio'))
+        except (TypeError,ValueError,OverflowError):weight=None
+        if weight is not None and not 0<=weight<=100:weight=None
+        holdings.append((i,symbol,isin,weight,row))
+    if not holdings:raise ValueError('KODEX domestic holdings missing')
+    return holdings
 
 
 def fund_points(body, request):
@@ -643,6 +685,7 @@ def validate_response(request, body):
     elif kind=='CITI_CATALOG':citi_notices(body)
     elif kind=='LSEG_WEIGHT_CATALOG':weight_catalog(body)
     elif kind.startswith('FUND'): fund_points(body,request)
+    elif kind=='KODEX_PCF':kodex_holdings(body,request)
     elif kind in ('FRED_INDEX','CBOE_INDEX'):
         rows=list(csv.DictReader(io.StringIO(body.decode('utf-8-sig'))))
         fields={'DATE','VVIX' if request['entity']=='VVIX' else 'CLOSE'} if kind=='CBOE_INDEX' else {request['entity']}

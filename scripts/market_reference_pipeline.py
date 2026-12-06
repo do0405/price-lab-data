@@ -13,7 +13,7 @@ def main():
     parser.add_argument('--seconds',type=int,default=1200)
     parser.add_argument('--max-requests',type=int,default=50)
     parser.add_argument('--max-batches',type=int,default=100)
-    parser.add_argument('--source-scope',choices=('all','sec','gaps','dart','dart-details'),default='all')
+    parser.add_argument('--source-scope',choices=('all','sec','gaps','dart','dart-details','kodex'),default='all')
     args=parser.parse_args()
     if not 60<=args.seconds<=3600 or not 1<=args.max_batches<=100: parser.error('Bounded cloud acquisition required')
     from price_lab.market_reference_pipeline import bootstrap,run
@@ -22,7 +22,8 @@ def main():
                source_kinds=(['SEC_MAP','SEC_FUND_MAP','SEC_CIK_NAMES','SEC_SUBMISSIONS','SEC_FACTS','SEC_ARCHIVE','SEC_PRIMARY'] if args.source_scope=='sec'
                     else ['SEC_CIK_NAMES','SEC_FUND_MAP','YAHOO_PRICE','STOCKANALYSIS_PRICE'] if args.source_scope=='gaps'
                     else ['DART_MASTER','DART_MULTI','DART_XBRL','DART_FULL'] if args.source_scope=='dart'
-                    else ['DART_XBRL','DART_FULL'] if args.source_scope=='dart-details' else None))
+                    else ['DART_XBRL','DART_FULL'] if args.source_scope=='dart-details'
+                    else ['KODEX_PCF','KIND_INDUSTRY','KRX_SECTOR'] if args.source_scope=='kodex' else None))
     if 'duckdb' in sys.modules or 'price_lab.local_credentials' in sys.modules: raise ValueError('Cloud reference runtime imported private/database code')
     print(json.dumps(result),flush=True)
 

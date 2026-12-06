@@ -12,6 +12,21 @@ from test_market_reference_sources import fund_body,payload,jpm_body
 NOW=datetime(2026,11,24,tzinfo=timezone.utc)
 
 
+def test_krx_membership_backfill_targets_missing_month_ends_with_bounded_pending():
+    state=p.initial_state('2026-11-23');b=bootstrap()
+    b['kr_sessions']=['2026-08-28','2026-08-31','2026-09-30','2026-10-30','2026-11-20','2026-11-23']
+    done=s.task('KRX_MEMBERS','KOSPI200','2026-10-30')
+    state['checked'][s.digest(done)]={'status':'COLLECTED','checked_at':NOW.isoformat()}
+    p.plan(state,b,NOW)
+    tasks=[t for t in state['pending'] if t['kind']=='KRX_MEMBERS']
+    assert {(t['entity'],t['requested_date']) for t in tasks}=={
+        (index,day) for index in ('KOSPI200','KOSDAQ150')
+        for day in ('2026-08-31','2026-09-30','2026-10-30','2026-11-23')
+        if (index,day)!=('KOSPI200','2026-10-30')}
+    p.plan(state,b,NOW)
+    assert [t for t in state['pending'] if t['kind']=='KRX_MEMBERS']==tasks
+
+
 def test_retained_filing_targets_do_not_request_completed_originals_again():
     state=p.initial_state('2026-11-23');b=bootstrap()
     b['dart_filing_targets']=['00126380:20260310002820:11011']
@@ -678,8 +693,10 @@ def test_pending_topup_is_bounded_even_with_denied_providers():
     for _ in range(1000): p.plan(state,b,NOW)
     # Fixed, verified archive seeds are separate from bounded queue top-ups.
     fund_maps=sum(t['kind']=='SEC_FUND_MAP' for t in state['pending'])
+    kodex_tasks=sum(t['kind']=='KODEX_PCF' for t in state['pending'])
     assert fund_maps==1
-    assert len(state['pending'])-len(s.RUSSELL_ARCHIVE_REPORTS)-fund_maps<100
+    assert 1<=kodex_tasks<=8
+    assert len(state['pending'])-len(s.RUSSELL_ARCHIVE_REPORTS)-fund_maps-kodex_tasks<100
 
 
 def test_old_catalog_checkpoint_migrates_without_repeating_404_or_losing_scope():
@@ -815,3 +832,29 @@ def test_recent_completed_index_week_is_not_starved_by_unpublished_latest_sessio
     state['checked'][s.digest(completed)]=dict(status='COLLECTED',checked_at=NOW.isoformat())
     state['pending']=[t for t in state['pending'] if t!=completed];p.plan(state,b,NOW)
     assert completed not in state['pending']
+
+
+def test_kodex_recovery_uses_desktop_with_stable_legacy_task_validation():
+    day='2021-12-30'
+    legacy=s.task('KODEX_PCF','KODEX150',day)
+    official=s.task('KODEX_PCF','KODEX150',day,page=1)
+    assert s.validate_task(legacy)['url'].startswith('https://m.samsungfund.com/')
+    assert s.validate_task(official)['url'].startswith('https://www.samsungfund.com/')
+    state=p.initial_state('2026-11-23')
+    state['pending']=[legacy]
+    p.plan(state,bootstrap(),NOW)
+    assert legacy not in state['pending'] and state['pending'].count(official)==1
+    assert sum(t['kind']=='KODEX_PCF' for t in state['pending'])<=8
+
+
+def test_kind_directory_records_unchanged_bytes_on_next_korean_observation_day():
+    from datetime import timedelta
+    body='<table><tr><td>종목코드</td><td>업종</td></tr><tr><td>005930</td><td>반도체</td></tr></table>'.encode()
+    state=p.initial_state('2026-11-23')
+    options=dict(max_requests=1,fetch=lambda t:(200,{},body),source_kinds=['KIND_INDUSTRY'],sleep=lambda _:None)
+    first=p.collect(state,bootstrap(),now=NOW,**options)
+    repeated=p.collect(first['state'],bootstrap(),now=NOW+timedelta(hours=6),**options)
+    next_day=p.collect(repeated['state'],bootstrap(),now=NOW+timedelta(days=1),**options)
+    assert len(first['records'])==len(next_day['records'])==1 and repeated['records']==[]
+    assert first['records'][0]['body_sha256']==next_day['records'][0]['body_sha256']
+    assert first['records'][0]['retrieved_at']!=next_day['records'][0]['retrieved_at']

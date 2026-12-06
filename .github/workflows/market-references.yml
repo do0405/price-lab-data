@@ -10,9 +10,9 @@ on:
         options: ['1200', '300', '600']
         default: '1200'
       source_scope:
-        description: Collect all references, SEC evidence, or gap prices and issuer names
+        description: Select the public reference sources to collect
         type: choice
-        options: ['all', 'sec', 'gaps', 'dart', 'dart-details']
+        options: ['all', 'sec', 'gaps', 'dart', 'dart-details', 'kodex']
         default: 'all'
 permissions:
   contents: read

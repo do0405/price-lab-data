@@ -326,6 +326,15 @@ def plan(state, bootstrap, now):
     prior_through=state['through']
     state['through']=max(state['through'],through)
     pending={s.digest(t):t for t in deferred+state['pending']}
+    for key, old in list(pending.items()):
+        if old['kind']=='KODEX_PCF' and old['page']==0:
+            pending.pop(key)
+            desktop=s.task('KODEX_PCF',old['entity'],old['requested_date'],page=1)
+            desktop_key=s.digest(desktop)
+            if desktop_key not in state['checked']:
+                pending.setdefault(desktop_key,desktop)
+                if key in retained:retained.add(desktop_key)
+            retained.discard(key)
     if state['cursors'].get('jpm_catalog_contract',0)<3:
         for key,metadata in state['checked'].items():
             t=metadata.get('task',{})
@@ -458,6 +467,7 @@ def plan(state, bootstrap, now):
         last=bootstrap['kr_sessions'][-1]
         current += [s.task('KRX_INDEX',family,last) for family in ('kospi','kosdaq','krx')]
         current += [s.task('KRX_MEMBERS',index,last) for index in ('KOSPI200','KOSDAQ150')]
+        current += [s.task('KODEX_PCF',fund,last,page=1) for fund,(_,_,first) in s.KODEX_FUNDS.items() if last>=first]
         current += [s.task('KRX_SECTOR',market,last) for market in ('KOSPI','KOSDAQ')]
         due={}
         for t in current:
@@ -468,8 +478,37 @@ def plan(state, bootstrap, now):
         state['cursors']['daily']=today
         state['cursors']['current_window']=window
     for key,metadata in state['checked'].items():
-        if metadata.get('task') and metadata.get('retry_at','')<=now.isoformat():
-            pending.setdefault(key,metadata['task'])
+        task=metadata.get('task')
+        legacy_kodex=task and task['kind']=='KODEX_PCF' and task['page']==0
+        if task and not legacy_kodex and metadata.get('retry_at','')<=now.isoformat():
+            pending.setdefault(key,task)
+    # The daily tail follows new sessions. Historical coverage gets a separate
+    # bounded queue of observed month ends, keyed by the original request date.
+    # A denied request keeps the standard retry/cooldown, and completed dates
+    # do not shift or get fetched again when the calendar extends.
+    month_ends={day[:7]:day for day in bootstrap['kr_sessions']}
+    if '2021-12-30' in bootstrap['kr_sessions']:
+        recovery=s.task('KODEX_PCF','KODEX150','2021-12-30',page=1)
+        recovery_key=s.digest(recovery)
+        if recovery_key not in state['checked']:
+            pending={recovery_key:recovery,**pending}
+    membership_sources={'KRX_MEMBERS':{'KOSPI200':'','KOSDAQ150':''},
+                        'KODEX_PCF':{fund:fields[2] for fund,fields in s.KODEX_FUNDS.items()}}
+    for kind,entities in membership_sources.items():
+        available=8-sum(t['kind']==kind for t in pending.values())
+        for day in reversed(month_ends.values()):
+            if available<=0:break
+            for entity,first in entities.items():
+                if available<=0:break
+                if day<first:continue
+                count=len(pending)
+                if kind=='KODEX_PCF':
+                    legacy=s.task(kind,entity,day)
+                    if s.digest(legacy) not in state['seen']:
+                        add(s.task(kind,entity,day,page=1))
+                else:
+                    add(s.task(kind,entity,day))
+                available-=len(pending)-count
     # Top up all categories fairly; cursors are part of the signed checkpoint.
     issuers=list(dict.fromkeys(bootstrap['ciks']+state['cursors'].get('issuer_additions',[])))
     cycle=state['cursors'].setdefault('sec_cycle',str((now-timedelta(days=now.weekday())).date()))
@@ -763,9 +802,17 @@ def collect(state,bootstrap,*,max_requests=50,now=None,fetch=None,sleep=time.sle
             semantic_unchanged=bool(semantic and state['checked'].get(key,{}).get('semantic_sha256')==semantic and key in state['seen'])
             sha=state['seen'][key] if semantic_unchanged else hashlib.sha256(body).hexdigest()
             changed=state['seen'].get(key)!=sha
-            if sha not in state['seen'].values():
-                retrieved=fixed or datetime.now(timezone.utc)
-                records.append(dict(task=t,retrieved_at=retrieved.isoformat(),body_base64=base64.b64encode(body).decode(),body_sha256=sha))
+            retrieved=(fixed or datetime.now(timezone.utc)).isoformat()
+            kind_day=s.kind_observation_day(retrieved) if t['kind']=='KIND_INDUSTRY' else None
+            if kind_day:
+                observed=state['cursors'].get('kind_daily_distinct',{})
+                bodies=observed.get('bodies',[]) if observed.get('day')==kind_day else []
+                is_new=sha not in bodies
+                state['cursors']['kind_daily_distinct']=dict(day=kind_day,bodies=sorted({*bodies,sha}))
+            else:
+                is_new=sha not in state['seen'].values()
+            if is_new:
+                records.append(dict(task=t,retrieved_at=retrieved,body_base64=base64.b64encode(body).decode(),body_sha256=sha))
             else: unchanged+=1
             state['seen'][key]=sha; state['checked'][key]=dict(status='COLLECTED',checked_at=now.isoformat())
             if semantic:state['checked'][key]['semantic_sha256']=semantic
