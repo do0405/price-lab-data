@@ -18,6 +18,7 @@ import time
 from urllib.parse import urlsplit
 import pandas as pd
 import requests
+from .crypto_policy import RETIRED_CRYPTO_PAIRS
 
 MARKETS=('us','kr','crypto')
 BENCHMARKS={'us':('SPY','QQQ'),'kr':('069500','229200'),'crypto':('BTC/USD',)}
@@ -217,6 +218,7 @@ class AlpacaProvider:
                'provider_asset_id':r.get('id'),'provider_asset_class':r.get('class'),'active_at_collection':r.get('status')=='active',
                'broker_tradable':r.get('tradable'),'universe_source':'alpaca_active_assets','observed_at':observed} for r in values
               if r.get('status')=='active' and (market=='crypto' or r.get('exchange') in allowed)]
+        if market=='crypto':rows=[row for row in rows if row['symbol'] not in RETIRED_CRYPTO_PAIRS]
         if not rows:raise ProviderError('Alpaca supported universe empty')
         frame=pd.DataFrame(rows);self._asset_cache[market]=frame
         return frame.copy()
@@ -245,11 +247,12 @@ class AlpacaProvider:
                     if not isinstance(asof,str) or pd.Timestamp(asof).date().isoformat()!=asof:raise ValueError()
                 except (TypeError,ValueError):raise ProviderError('Invalid Alpaca entity asof') from None
         elif asof is not None:raise ValueError('Crypto bars do not support entity asof')
-        wanted=set(pd.DatetimeIndex(sessions).normalize());rows=[]
+        wanted=set(pd.DatetimeIndex(sessions).normalize());rows=[];crypto_requested=[]
         for offset in range(0,len(symbols),batch_size):
             chunk=list(symbols[offset:offset+batch_size]);params={'symbols':','.join(chunk),'timeframe':'1Day','start':_day(min(wanted)),
                 'end':_day(max(wanted)+pd.Timedelta(days=1))+'T00:00:00Z','limit':10000,'sort':'asc'}
             if market=='us':params.update(feed=self.feed,adjustment=adjustment,asof=asof)
+            else:crypto_requested.extend(params['symbols'].split(','))
             path='/v2/stocks/bars' if market=='us' else '/v1beta3/crypto/us/bars'
             for page in self._pages(path,params,'bars'):
                 if not isinstance(page,dict):raise ProviderError('Alpaca bars shape invalid')
@@ -277,6 +280,9 @@ class AlpacaProvider:
             frame.attrs['alpaca_query']=dict(symbols=list(symbols),timeframe='1Day',start=_day(min(wanted)),
                 end=_day(max(wanted)+pd.Timedelta(days=1))+'T00:00:00Z',feed=self.feed,
                 asof=asof,adjustment=adjustment,batch_size=batch_size)
+        else:
+            frame.attrs['alpaca_crypto_query']=dict(symbols=crypto_requested,timeframe='1Day',
+                start=_day(min(wanted)),end=_day(max(wanted)+pd.Timedelta(days=1))+'T00:00:00Z')
         return frame
     def fetch_actions(self,start,end):
         result=[]
@@ -470,6 +476,7 @@ class Providers:
         if market in ('us','crypto'):
             active=self.alpaca.fetch_assets(market)
             universe=pd.concat([universe,active],ignore_index=True).drop_duplicates(['market','symbol'],keep='last')
+            if market=='crypto':universe=universe.loc[~universe.symbol.isin(RETIRED_CRYPTO_PAIRS)]
             symbols=sorted(set(universe.symbol)|set(BENCHMARKS[market]))
             bars=self.alpaca.fetch_bars(market,symbols,sessions)
             if market=='us':actions=self.alpaca.fetch_actions(action_start,max(sessions))
@@ -505,6 +512,7 @@ class Providers:
         batch=MarketBatch(market,bars,universe,actions,list(sessions),{'actions_complete':True,'benchmarks_complete':True,
             'turnover':'KR exact provider value; US/crypto provider VWAP*volume','kr_actions':'KSD nominal/capital changes require relisting/reference confirmation'},tuple(deferred))
         if 'alpaca_query' in bars.attrs:batch.provenance['alpaca_query']=dict(bars.attrs['alpaca_query'])
+        if 'alpaca_crypto_query' in bars.attrs:batch.provenance['alpaca_crypto_query']=dict(bars.attrs['alpaca_crypto_query'])
         from .price_validation_collect import collect_observations
         batch.provenance['validation_observations']=collect_observations(self,batch)
         return batch

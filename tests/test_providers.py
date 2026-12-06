@@ -34,6 +34,21 @@ def test_registered_txse_assets_are_collected_without_admitting_otc(exchange):
     assert frame.symbol.tolist()==['OBK'] and frame.iloc[0].provider_asset_id=='listed'
 
 
+def test_daily_crypto_collection_excludes_retired_pairs_from_fresh_and_seed_assets():
+    p=module()
+    retired=['ETH/BTC','BTC/BTC','BTC/USDT']
+    values=[dict(symbol=s,status='active') for s in ['ETH/USDT',*retired]]
+    bar=dict(t='2024-01-01T00:00:00Z',o=10.,h=11.,l=9.,c=10.,v=3.,vw=10.)
+    session=Session([Response(values),Response(dict(bars={'BTC/USD':[bar]}))])
+    alpaca=p.AlpacaProvider('key','secret',client=p.HttpClient(session,min_interval=0))
+    assert alpaca.fetch_assets('crypto').symbol.tolist()==['ETH/USDT']
+    seed=pd.DataFrame({'market':'crypto','symbol':['BTC/USD',*retired]})
+    collected=p.Providers(alpaca=alpaca).fetch_market_part('crypto',[pd.Timestamp('2024-01-01')],seed)
+    requested=session.calls[-1][2]['params']['symbols'].split(',')
+    assert collected.provenance['alpaca_crypto_query']['symbols']==requested
+    assert set(collected.assets.symbol)==set(requested)=={'BTC/USD','ETH/USDT'}
+
+
 def test_completed_sessions_use_exchange_close_and_crypto_utc():
     p=module()
     assert p.completed_sessions('us','2024-07-03','2024-07-05T16:59:00Z')==[pd.Timestamp('2024-07-03')]
