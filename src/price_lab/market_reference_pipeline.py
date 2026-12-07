@@ -615,6 +615,10 @@ def plan(state, bootstrap, now):
 class Fetcher:
     def __init__(self, *, credentials=None, guard=None):
         self.session=requests.Session(); self.credentials=credentials or os.environ; self.guard=guard; self._dart=None
+    def close(self):
+        if self._dart is not None:
+            self._dart.close()
+        self.session.close()
     def __call__(self, task):
         s.validate_task(task)
         if self.guard: self.guard()
@@ -690,6 +694,16 @@ def _reserved_reference(ready, cursor):
 
 
 def collect(state,bootstrap,*,max_requests=50,now=None,fetch=None,sleep=time.sleep,deadline=None,source_kinds=None,recover_sec_identity=False):
+    own_fetcher = Fetcher() if fetch is None else None
+    try:
+        return _collect(state,bootstrap,max_requests=max_requests,now=now,fetch=own_fetcher or fetch,sleep=sleep,
+                        deadline=deadline,source_kinds=source_kinds,recover_sec_identity=recover_sec_identity)
+    finally:
+        if own_fetcher is not None:
+            own_fetcher.close()
+
+
+def _collect(state,bootstrap,*,max_requests,now,fetch,sleep,deadline,source_kinds,recover_sec_identity):
     if type(max_requests) is not int or not 1<=max_requests<=100: raise ValueError('Bounded market requests required')
     if source_kinds is not None and (not isinstance(source_kinds,(list,tuple)) or not 1<=len(source_kinds)<=50
             or any(not isinstance(kind,str) or not re.fullmatch(r'[A-Z_]{1,50}',kind) for kind in source_kinds)):
@@ -704,7 +718,6 @@ def collect(state,bootstrap,*,max_requests=50,now=None,fetch=None,sleep=time.sle
     for host,cooldown in list(state['cooldowns'].items()):
         if cooldown['reason']=='HTTP_404': state['cooldowns'].pop(host)
         elif host=='api.finra.org' and cooldown['reason']=='HTTP_204':state['cooldowns'].pop(host)
-    fetch=fetch or Fetcher()
     recovery=[s.task('SEC_SUBMISSIONS','0000320193'),s.task('SEC_MAP')] if recover_sec_identity else []
     for _ in range(max_requests):
         now=fixed or datetime.now(timezone.utc)
@@ -870,7 +883,11 @@ def run(bootstrap, directory, *, seconds=600,max_requests=50,max_batches=10,role
         for _ in range(max_batches):
             if time.monotonic()>=end-40: break
             owner.guard(force=True)
-            result=collect(state,bootstrap,max_requests=max_requests,fetch=Fetcher(credentials=credentials,guard=owner.guard),deadline=end,source_kinds=source_kinds,recover_sec_identity=recover_sec_identity and not summaries)
+            fetcher=Fetcher(credentials=credentials,guard=owner.guard)
+            try:
+                result=collect(state,bootstrap,max_requests=max_requests,fetch=fetcher,deadline=end,source_kinds=source_kinds,recover_sec_identity=recover_sec_identity and not summaries)
+            finally:
+                fetcher.close()
             if not result['requests']: break
             payload=dict(schema='research-delta-v1',stream_id=s.STREAM,sequence=prior['sequence']+1 if prior else 1,
                          previous_package_sha256=package_digest(prior) if prior else None,bootstrap_anchor_sha256=s.ANCHOR,

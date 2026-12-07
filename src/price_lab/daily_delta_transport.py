@@ -66,7 +66,7 @@ def package_tag(sequence,digest):
     return f'delta-daily-{sequence:012d}-{digest}'
 
 
-def _api(method,path,*,token=None,payload=None,stream=None,revalidate=False):
+def _api(method,path,*,token=None,payload=None,stream=None,revalidate=False,include_date=False):
     url=path if path.startswith('https://') else API+path
     if urlsplit(url).hostname not in ('api.github.com','uploads.github.com'):
         raise ValueError('Invalid daily package API host')
@@ -83,8 +83,9 @@ def _api(method,path,*,token=None,payload=None,stream=None,revalidate=False):
         raise RuntimeError('Daily package API transport failed') from None
     if response.status_code not in (200,201,204):
         raise RuntimeError(f'Daily package API failed: HTTP {response.status_code}')
-    try:return response.json() if response.content else {}
+    try:result=response.json() if response.content else {}
     except (ValueError,TypeError):raise ValueError('Invalid daily package API response') from None
+    return (result,response.headers.get('Date')) if include_date else result
 
 
 def package_metadata(release):
