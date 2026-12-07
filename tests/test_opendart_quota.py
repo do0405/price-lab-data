@@ -191,13 +191,14 @@ def test_uncertain_reserve_and_release_recover_without_duplicates(monkeypatch):
     assert journal.commits == 2 and len(journal.sends) == 1
 
 
-def test_transport_error_consumes_permit_without_automatic_resend(monkeypatch):
+def test_transport_error_consumes_permit_without_automatic_resend(monkeypatch, caplog):
     journal = SharedJournal(monkeypatch)
     local = journal.client('local')
     journal.response = q.requests.Timeout('private URL')
     with pytest.raises(RuntimeError, match='reservation retained') as exc:
         local.get('/api/list.json', {'request': 'lost'})
     assert 'private URL' not in str(exc.value)
+    assert 'transport failed (Timeout)' in caplog.text and 'private URL' not in caplog.text
     assert len(journal.sends) == 1
     journal.response = Response()
     for index in range(9):

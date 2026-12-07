@@ -19,6 +19,7 @@ from .daily_delta_transport import _api
 from .research_delta_codec import _canonical, _loads, sign_control, verify_control
 
 PATH = '/contents/.github/opendart-quota.json'
+LOG = logging.getLogger(__name__)
 V2 = 'opendart-account-budget-v2'
 VERSION = 'opendart-account-budget-v3'
 MAX_COUNT = 2**63 - 1  # Wire bound.
@@ -256,7 +257,7 @@ class OpenDartHTTP:
                     self._publish_cooldown()
                 self._release()
             except (ValueError, RuntimeError, OSError):
-                logging.getLogger(__name__).warning('OpenDART batch close could not be confirmed by GitHub')
+                LOG.warning('OpenDART batch close could not be confirmed by GitHub')
 
     def get(self, endpoint, params):
         if endpoint not in ENDPOINTS or not isinstance(params, dict) or 'crtfc_key' in params:
@@ -267,13 +268,25 @@ class OpenDartHTTP:
             if self._batch is not None and (not self._batch.remaining or time.monotonic() >= self._batch.send_before):
                 self._release()
             if self._batch is None:
-                self._batch = _acquire(self._account, self._token, self._key, self._batch_size)
+                try:
+                    self._batch = _acquire(self._account, self._token, self._key, self._batch_size)
+                except QuotaDeferred:
+                    raise
+                except (ValueError, RuntimeError, OSError) as exc:
+                    LOG.warning('OpenDART batch acquisition failed (%s)', type(exc).__name__)
+                    raise
                 # Confirmation follows the previous owner's release or expiry.
                 self._next_send = time.monotonic() + INTERVAL
             delay = self._next_send - time.monotonic()
             if delay > 0:
                 time.sleep(delay)
-            _, state, clock, _ = _read(self._account, self._token, self._key)
+            try:
+                _, state, clock, _ = _read(self._account, self._token, self._key)
+            except QuotaDeferred:
+                raise
+            except (ValueError, RuntimeError, OSError) as exc:
+                LOG.warning('OpenDART shared journal preflight failed (%s)', type(exc).__name__)
+                raise
             _check_cooldown(state, clock)
             if (not state['lease'] or state['lease']['id'] != self._batch.id
                     or time.monotonic() >= self._batch.send_before):
@@ -296,16 +309,19 @@ class OpenDartHTTP:
                     self._release((retry_after, 60))
                     raise QuotaDeferred('OpenDART HTTP 429 shared cooldown')
                 if response.status_code != 200:
+                    LOG.warning('OpenDART provider %s returned HTTP %d', endpoint, response.status_code)
                     raise RuntimeError('OpenDART HTTP status ' + str(response.status_code))
                 pieces = []
                 size = 0
                 for chunk in response.iter_content(1024 * 1024):
                     size += len(chunk)
                     if size > 64 * 1024**2:
+                        LOG.warning('OpenDART provider %s exceeded the 64MiB response limit', endpoint)
                         raise ValueError('OpenDART response exceeds 64MiB')
                     pieces.append(chunk)
                 body = b''.join(pieces)
-        except requests.RequestException:
+        except requests.RequestException as exc:
+            LOG.warning('OpenDART provider %s transport failed (%s)', endpoint, type(exc).__name__)
             raise RuntimeError('OpenDART transport failed; reservation retained') from None
 
         captured = datetime.now(timezone.utc)
