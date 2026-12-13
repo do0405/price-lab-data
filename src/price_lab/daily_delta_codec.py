@@ -8,7 +8,7 @@ envelope is ineligible. The collector/local applier enforce benchmark OHLC;
 only the local applier decides which ordinary rows enter managed price views.
 """
 import base64
-from datetime import date, datetime, timezone
+from datetime import date, datetime
 import gzip
 import hashlib
 import hmac

@@ -2,11 +2,9 @@
 
 No credentials, database or order APIs. Keep source observations unadjusted.
 """
-import calendar
 import csv
 import hashlib
 from datetime import date,datetime,timedelta
-from html import unescape
 import io
 import json
 import re

@@ -16,7 +16,7 @@ import re
 import time
 
 from .kr_evidence_sources import (
-    KIND,KIS,MERGER_TR,MAX_BYTES,KIND_REPORT_NAMES,canonical,day,instant,
+    KIS,MERGER_TR,MAX_BYTES,KIND_REPORT_NAMES,canonical,day,instant,
     _sha,_hash,_id,_code,_date_label,_kind_options,_kis_task,_kind_task,
     _kind_rows,_document_links,_viewer_document_task,_merger_rows,
     krx_task,kind_list_task,kind_list_rows,validate_task,
