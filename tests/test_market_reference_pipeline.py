@@ -823,6 +823,45 @@ def test_new_factsheet_is_found_even_inside_an_existing_refresh_window():
     assert task in state['pending']
 
 
+def test_krx_openapi_level_has_a_slot_without_replacing_denied_web_data(monkeypatch):
+    b=bootstrap()
+    blocked=s.task('POS_KRX_FLOW','9000',b['through'])
+    state=p.initial_state(b['through'])
+    state['pending']=[blocked,s.task('CITI_ATTACHMENT','9001')]
+    state['cooldowns']['data.krx.co.kr']=dict(reason='HTTP_403',retry_at='2026-11-25T00:00:00+00:00')
+    monkeypatch.setattr(s,'MAX_PENDING_TASKS',3)
+    sent=[]
+    def read(t):
+        sent.append(t)
+        return 200,{},json.dumps({'OutBlock_1':[dict(BAS_DD='20261123',IDX_CLSS='KOSPI',
+            IDX_NM='KOSPI',CLSPRC_IDX='1234')]}).encode()
+    result=p.collect(state,b,now=NOW,max_requests=1,fetch=read,sleep=lambda _:None)
+    assert sent==[s.task('KRX_INDEX','kospi',b['through'])]
+    assert len(result['records'])==1
+    assert blocked in result['state']['pending'] and s.digest(blocked) not in result['state']['seen']
+    assert result['state']['cooldowns']==state['cooldowns']
+
+
+def test_regional_denial_retains_pending_without_repeated_requests_or_false_success():
+    b=bootstrap();b['positioning_enabled']=True
+    held=s.task('POS_CRYPTO_OI','BTCUSDT',b['through'])
+    state=p.initial_state(b['through']);state['pending']=[held]
+    out=p.collect(state,b,now=NOW,max_requests=2,source_kinds=['POS_CRYPTO_OI'],
+                  fetch=lambda _: (451,{},b''),sleep=lambda _:None)
+    assert out['requests']==1 and not out['records']
+    previous=out['state']
+    assert previous['cooldowns']['fapi.binance.com']['reason']=='HTTP_451'
+    queued=[t for t in previous['pending'] if t['kind'].startswith('POS_CRYPTO')]
+    b['through']='2026-11-26'
+    result=p.collect(previous,b,now=NOW.replace(day=27),max_requests=1,
+                     source_kinds=['POS_CRYPTO_OI','POS_CRYPTO_RATIO','POS_CRYPTO_FUNDING'],
+                     fetch=lambda _:pytest.fail('regional denial must be retained'),sleep=lambda _:None)
+    after=result['state']
+    assert result['requests']==0 and not result['records']
+    assert held in queued and [t for t in after['pending'] if t['kind'].startswith('POS_CRYPTO')]==queued
+    assert s.digest(held) not in after['seen'] and s.digest(held) not in after['checked']
+
+
 def test_recent_completed_index_week_is_not_starved_by_unpublished_latest_session():
     b=bootstrap();b['kr_sessions']=['2026-11-16','2026-11-17','2026-11-18','2026-11-19','2026-11-20','2026-11-23']
     state=p.initial_state(b['through']);p.plan(state,b,NOW)

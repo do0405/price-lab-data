@@ -128,6 +128,30 @@ def test_round_robin_does_not_starve_documents_behind_master_or_index_backfill()
     assert set(calls)=={'krx_reference','kis_merger_split','kind_document'}
 
 
+def test_kind_archived_path_retry_yields_to_new_work_and_honors_provider_deadline():
+    m=module()
+    audit=dict(source='kind_document_path',url='https://kind.krx.co.kr/common/disclsviewer.do',
+               method='GET',receipt_id='20240114000001',params=dict(method='searchContents',docNo='20240114000002'))
+    q=only(state(),'kind',[audit])
+    key=sources()._id(audit)
+    q['seen'][key]='f'*64;q['completed'].append(key)
+    q['cursors']['kind_turn']=3
+    denied=m.collect_batch(q,fetch=lambda t:dict(status_code=403,headers={'Retry-After':'7200'}),
+                           reserve=grant,now=NOW,max_requests=1,reservation_id='denied')
+    s=denied['state'];assert s['cooldowns']['kind']['next_retry_at']==(NOW+timedelta(hours=2)).isoformat()
+    assert s['pending']['kind']==[audit] and s['seen'][key]=='f'*64
+    fresh=sources().kind_list_task('KOSPI',s['start_date'],s['end_date'])
+    s['pending']['kind'].append(fresh)
+    blocked=m.collect_batch(s,fetch=lambda _:pytest.fail('cooldown'),reserve=grant,
+                            now=NOW+timedelta(hours=1),max_requests=1,reservation_id='early')
+    assert not blocked['requests_by_provider']['kind']
+    calls=[]
+    m.collect_batch(s,fetch=lambda t:calls.append(t) or dict(status_code=403),reserve=grant,
+                    now=NOW+timedelta(hours=2),max_requests=1,reservation_id='retry')
+    assert calls==[fresh]
+    assert m._retry(403,{'Retry-After':'1'},NOW)==NOW+timedelta(hours=1)
+
+
 def test_completed_backfill_rotates_audits_and_daily_list_discovery():
     q=state();q['completed']=[sources()._id(t) for values in q['pending'].values() for t in values]
     q['pending']={p:[] for p in ('krx','kis','kind')};q['discovery']['list_date']='2024-02-01'

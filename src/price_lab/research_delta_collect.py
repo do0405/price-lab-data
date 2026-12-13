@@ -265,6 +265,11 @@ def _plan(state,now):
 def _select(state,provider):
     tasks=state['pending'][provider]
     if provider!='kind':return tasks[0]
+    # Archived document-path audits must not block fresh work after a cooldown.
+    if len(tasks)>1 and any(t['source']=='kind_document_path' for t in tasks):
+        completed=set(state['completed'])
+        fresh=[t for t in tasks if t['source']!='kind_document_path' or _id(t) not in completed]
+        if fresh:tasks=fresh
     kinds=('kind_list','kind_index','kind_document','kind_document_path');turn=state['cursors']['kind_turn']
     for offset in range(len(kinds)):
         name=kinds[(turn+offset)%len(kinds)]
@@ -352,13 +357,14 @@ def _process(state,task,body,metadata):
 
 
 def _retry(code,headers,now):
-    if code==429:
+    minimum=3600 if code in (401,403,451) else 1
+    if code in (401,403,429,451):
         value=headers.get('Retry-After','')
-        try:return now+timedelta(seconds=max(1,float(value)))
+        try:return now+timedelta(seconds=max(minimum,float(value)))
         except (ValueError,TypeError,OverflowError):
-            try:return max(now+timedelta(seconds=1),instant(parsedate_to_datetime(value)))
+            try:return max(now+timedelta(seconds=minimum),instant(parsedate_to_datetime(value)))
             except (ValueError,TypeError,OverflowError):pass
-    return now+timedelta(seconds=3600 if code in (401,403) else 60)
+    return now+timedelta(seconds=max(60,minimum))
 
 
 def collect_batch(state,*,fetch=None,reserve,now=None,max_requests=100,reservation_id=None,initial=None,

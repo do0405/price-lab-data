@@ -320,6 +320,17 @@ def _queue_discovery(state,children):
     s.validate_state(state)
 
 
+def _krx_web_denied(state):
+    return state['cooldowns'].get('data.krx.co.kr',{}).get('reason')=='HTTP_403'
+
+
+def _region_held(state, task):
+    # An explicit regional denial is not a transient network error. Keep the
+    # signed backlog intact and require a reviewed change before resuming.
+    host=urlsplit(task['url']).hostname
+    return host=='fapi.binance.com' and state['cooldowns'].get(host,{}).get('reason')=='HTTP_451'
+
+
 def plan(state, bootstrap, now, *, prioritize_kodex=False):
     """Resume historical work, with a daily front slice for current snapshots."""
     s.validate_state(state)
@@ -383,7 +394,7 @@ def plan(state, bootstrap, now, *, prioritize_kodex=False):
     # completed week in scope instead of leaving all modern levels behind the
     # chronological 2010 backfill. Empty/failed tasks keep their own backoff.
     recent_indices={}
-    for day in bootstrap['kr_sessions'][-5:]:
+    for day in reversed(bootstrap['kr_sessions'][-5:]):
         for family in ('kospi','kosdaq','krx'):
             t=s.task('KRX_INDEX',family,day);key=s.digest(t)
             if key not in state['checked'] and key not in pending:recent_indices[key]=t
@@ -603,9 +614,12 @@ def plan(state, bootstrap, now, *, prioritize_kodex=False):
     pending={**catalogs,**restored,**primary,**urgent,**pending}
     from .positioning_sources import planned as positioning_plan
     for candidate in positioning_plan(bootstrap,state,now):
+        if _region_held(state,candidate):continue
         pending.setdefault(s.digest(candidate),candidate)
     # Deferred source children precede newly generated plans, while existing
     # queued tasks are always retained even if the plan fills the queue.
+    if _krx_web_denied(state):
+        pending={**recent_indices,**pending}
     pending={**{s.digest(t):t for t in deferred},**pending}
     if prioritize_kodex:
         # A KODEX-only run must use the available slots for its own frontier.
@@ -739,7 +753,9 @@ def _collect(state,bootstrap,*,max_requests,now,fetch,sleep,deadline,source_kind
         else:
             plan(state,bootstrap,now)
         contexts=state['cursors'].setdefault('primary_filing_contexts',{})
-        ready=[t for t in state['pending'] if state['cooldowns'].get(urlsplit(t['url']).hostname,{}).get('retry_at','')<=now.isoformat() and state['checked'].get(s.digest(t),{}).get('retry_at','')<=now.isoformat()]
+        ready=[t for t in state['pending'] if not _region_held(state,t)
+               and state['cooldowns'].get(urlsplit(t['url']).hostname,{}).get('retry_at','')<=now.isoformat()
+               and state['checked'].get(s.digest(t),{}).get('retry_at','')<=now.isoformat()]
         if source_kinds is not None:ready=[t for t in ready if t['kind'] in source_kinds]
         canary=recovery.pop(0) if recovery else None
         if not ready and canary is None: break
@@ -748,6 +764,12 @@ def _collect(state,bootstrap,*,max_requests,now,fetch,sleep,deadline,source_kind
         # runs must reach the reserved slot. An older non-ADR backlog must
         # not monopolize it while SEC, OTC or depositary evidence is ready.
         slot=state['cursors'].get('reference_request_slot',0)
+        # A web-data denial must not starve the separately authenticated
+        # index feed. Never substitute an index level for members or flows.
+        if canary is None and ((slot==0 and _krx_web_denied(state)) or set(source_kinds or ())=={'KRX_INDEX'}):
+            sessions=bootstrap.get('kr_sessions',[])[-5:]
+            t=max((item for item in ready if item['kind']=='KRX_INDEX' and item['requested_date'] in sessions),
+                  key=lambda item:item['requested_date'],default=t)
         if canary is None and slot==4:
             dart=next((candidate for candidate in ready if candidate['kind']=='DART_MASTER'),None)
             if dart is None:
@@ -803,7 +825,7 @@ def _collect(state,bootstrap,*,max_requests,now,fetch,sleep,deadline,source_kind
         if reason=='RESPONSE_TOO_LARGE':
             state['checked'][key]=dict(status=reason,retry_at=(now+timedelta(days=30)).isoformat(),task=t)
         elif reason:
-            delay=86400 if status in (400,401,403,404) or reason in ('RESPONSE_CONTRACT','SEC_IDENTITY_NOT_CONFIGURED') else 300
+            delay=86400 if status in (400,401,403,404,451) or reason in ('RESPONSE_CONTRACT','SEC_IDENTITY_NOT_CONFIGURED') else 300
             if status==429:
                 try: delay=max(60,min(86400,int(headers.get('Retry-After','300'))))
                 except ValueError: delay=300
