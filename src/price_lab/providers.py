@@ -94,11 +94,20 @@ class HttpClient:
                 if delay>0:self.sleep(delay)
             self.last=self.clock()
             try:
-                response=self.session.request(method,url,headers=headers,params=dict(params or {}),json=body,timeout=(15,90),allow_redirects=False)
+                from contextlib import nullcontext
+                key=(headers or {}).get('appkey')
+                if not key and isinstance(body,dict):key=body.get('appkey')
+                policy=_kis_shared_policy(self) if endpoint.hostname=='openapi.koreainvestment.com' and key else None
+                with policy.permit(key,token=endpoint.path=='/oauth2/tokenP') if policy else nullcontext():
+                    response=self.session.request(method,url,headers=headers,params=dict(params or {}),json=body,timeout=(15,90),allow_redirects=False)
             except requests.RequestException:
                 if attempt==self.retries:raise ProviderError('Provider transport exhausted retries') from None
                 self.sleep(min(30,2**attempt));continue
             code=response.status_code
+            if code==429 and policy:
+                try:retry_after=float(response.headers.get('Retry-After',60))
+                except (ValueError,TypeError):retry_after=60
+                policy.cooldown(key,retry_after)
             if code==429 or 500<=code<600:
                 if attempt==self.retries:raise ProviderError(f'Provider HTTP {code}: retry budget exhausted')
                 try:delay=min(60,max(1,float(response.headers.get('Retry-After',2**attempt))))
@@ -333,6 +342,12 @@ class KrxProvider:
         return frame,pd.DataFrame(assets)
 
 
+def _kis_shared_policy(client):
+    if not (Path(__file__).resolve().parents[2]/'config/positioning-bootstrap.json').is_file():return None
+    from . import kis_request_policy
+    return kis_request_policy if kis_request_policy.active(getattr(client,'session',None)) else None
+
+
 class KisProvider:
     BASE='https://openapi.koreainvestment.com:9443'
     def __init__(self,key=None,secret=None,client=None):
@@ -342,16 +357,24 @@ class KisProvider:
     def _headers(self,tr_id):
         if not self._key or not self._secret:raise ProviderError('Missing KIS credentials')
         if self._token is None:
+            policy=_kis_shared_policy(self.client);shared=policy is not None
+            self._token=policy.cached_token(self._key) if shared else None
+            if self._token is not None:
+                return {'authorization':'Bearer '+self._token,'appkey':self._key,'appsecret':self._secret,'tr_id':tr_id,'custtype':'P'}
             response=self.client.request_json('POST',self.BASE+'/oauth2/tokenP',body={'grant_type':'client_credentials','appkey':self._key,'appsecret':self._secret},private=True)
             self._token=response.get('access_token')
             if not isinstance(self._token,str):raise ProviderError('KIS token unavailable')
+            if shared:policy.save_token(self._key,self._token,response.get('expires_in',86400))
         return {'authorization':'Bearer '+self._token,'appkey':self._key,'appsecret':self._secret,'tr_id':tr_id,'custtype':'P'}
     def _get(self,path,tr_id,params):
         delays=(1,5,20)
         for attempt in range(len(delays)+1):
-            value=self.client.request_json('GET',self.BASE+path,headers=self._headers(tr_id),params=params)
+            policy=_kis_shared_policy(self.client)
+            headers=self._headers(tr_id);shared=policy is not None
+            value=self.client.request_json('GET',self.BASE+path,headers=headers,params=params)
             if value.get('rt_cd')=='0':return value
             code=value.get('msg_cd')
+            if code=='EGW00201' and shared:policy.cooldown(self._key)
             if code not in {'OPSQ0008','EGW00201'}:raise ProviderError('KIS unsuccessful response')
             if attempt==len(delays):raise KisTemporaryError(code)
             if self.on_business_retry is not None:

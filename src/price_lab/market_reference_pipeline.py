@@ -35,8 +35,11 @@ def _config_targets(config):
     if version>=7 and 'dart_corporations' in config:expected|={'dart_corporations'}
     if version>=7 and 'dart_full_targets' in config:expected|={'dart_full_targets'}
     if version>=7 and 'dart_filing_targets' in config:expected|={'dart_filing_targets'}
+    if version>=7 and 'positioning_enabled' in config:expected|={'positioning_enabled'}
     if set(config)!=expected:
         raise ValueError('Market bootstrap contract mismatch')
+    if 'positioning_enabled' in config and type(config['positioning_enabled']) is not bool:
+        raise ValueError('Boolean positioning opt-in required')
     full_targets=config.get('dart_full_targets',[])
     if (not isinstance(full_targets,list) or len(full_targets)>5000 or len(set(full_targets))!=len(full_targets)):
         raise ValueError('Bounded unique OpenDART full targets required')
@@ -189,7 +192,8 @@ def bootstrap(config_path,now=None):
                 depositary_attachment_ids=config.get('depositary_attachment_ids',[]),jpm_document_ids=config.get('jpm_document_ids',[]),
                 capitalization_ciks=config.get('capitalization_ciks',[]),sec_primary_documents=config.get('sec_primary_documents',[]),price_symbols=config.get('price_symbols',[]),
                 dart_corporations=config.get('dart_corporations',[]),dart_full_targets=config.get('dart_full_targets',[]),
-                dart_filing_targets=config.get('dart_filing_targets',[]))
+                dart_filing_targets=config.get('dart_filing_targets',[]),
+                positioning_enabled=config.get('positioning_enabled',False))
 
 
 def _atomic(path, value):
@@ -316,7 +320,7 @@ def _queue_discovery(state,children):
     s.validate_state(state)
 
 
-def plan(state, bootstrap, now):
+def plan(state, bootstrap, now, *, prioritize_kodex=False):
     """Resume historical work, with a daily front slice for current snapshots."""
     s.validate_state(state)
     prior_cursors=copy.deepcopy(state['cursors'])
@@ -597,9 +601,16 @@ def plan(state, bootstrap, now):
         t=s.task('DART_XBRL',entity,day);key=s.digest(t)
         if key not in state['checked']:pending.setdefault(key,t)
     pending={**catalogs,**restored,**primary,**urgent,**pending}
+    from .positioning_sources import planned as positioning_plan
+    for candidate in positioning_plan(bootstrap,state,now):
+        pending.setdefault(s.digest(candidate),candidate)
     # Deferred source children precede newly generated plans, while existing
     # queued tasks are always retained even if the plan fills the queue.
     pending={**{s.digest(t):t for t in deferred},**pending}
+    if prioritize_kodex:
+        # A KODEX-only run must use the available slots for its own frontier.
+        # _fit_pending still preserves every previously queued request.
+        pending={**{k:t for k,t in pending.items() if t['kind']=='KODEX_PCF'},**pending}
     if deferred:state['cursors']['deferred_discovery']=deferred
     state['pending'],accepted=_fit_pending(state,pending,retained)
     if len(accepted)<len(pending):
@@ -649,12 +660,12 @@ class Fetcher:
                 'Origin':'https://www.nasdaq.com',
                 'Referer':'https://www.nasdaq.com/market-activity/stocks/screener',
                 'Accept-Language':'en-US,en;q=0.9'}
-        if task['kind']=='FINRA_DAILY':headers['Accept']='application/json'
+        if task['kind'] in ('FINRA_DAILY','POS_FINRA_INTEREST'):headers['Accept']='application/json'
         if task['kind']=='KRX_INDEX':
             value=self.credentials.get('KRX_API_KEY')
             if not value: return 401,{},b''
             headers['AUTH_KEY']=value
-        options={'json':task['params']} if task['kind'] in ('LSEG_CATALOG','FINRA_DAILY') else {'data':task['params']} if task['method']=='POST' else {'params':task['params']}
+        options={'json':task['params']} if task['kind'] in ('LSEG_CATALOG','FINRA_DAILY','POS_FINRA_INTEREST') else {'data':task['params']} if task['method']=='POST' else {'params':task['params']}
         try:
             with self.session.request(task['method'],task['url'],headers=headers,timeout=(15,35),allow_redirects=False,stream=True,**options) as response:
                 chunks=[]; total=0;limit=s.response_limit(task)
@@ -719,10 +730,14 @@ def _collect(state,bootstrap,*,max_requests,now,fetch,sleep,deadline,source_kind
         if cooldown['reason']=='HTTP_404': state['cooldowns'].pop(host)
         elif host=='api.finra.org' and cooldown['reason']=='HTTP_204':state['cooldowns'].pop(host)
     recovery=[s.task('SEC_SUBMISSIONS','0000320193'),s.task('SEC_MAP')] if recover_sec_identity else []
+    kodex_only=set(source_kinds or ())=={'KODEX_PCF'}
     for _ in range(max_requests):
         now=fixed or datetime.now(timezone.utc)
         if deadline is not None and time.monotonic()>=deadline-40: break
-        plan(state,bootstrap,now)
+        if kodex_only:
+            plan(state,bootstrap,now,prioritize_kodex=True)
+        else:
+            plan(state,bootstrap,now)
         contexts=state['cursors'].setdefault('primary_filing_contexts',{})
         ready=[t for t in state['pending'] if state['cooldowns'].get(urlsplit(t['url']).hostname,{}).get('retry_at','')<=now.isoformat() and state['checked'].get(s.digest(t),{}).get('retry_at','')<=now.isoformat()]
         if source_kinds is not None:ready=[t for t in ready if t['kind'] in source_kinds]
@@ -746,6 +761,14 @@ def _collect(state,bootstrap,*,max_requests,now,fetch,sleep,deadline,source_kind
             else:
                 t,position=_reserved_reference(ready,state['cursors'].get('reference_other_lane',0))
                 state['cursors']['reference_other_lane']=position
+        elif canary is None and slot==2 and any(candidate['kind'].startswith('POS_') for candidate in ready):
+            from .positioning_sources import KINDS
+            lanes=sorted(KINDS);position=state['cursors'].get('positioning_lane',0)%len(lanes)
+            for offset in range(len(lanes)):
+                lane=(position+offset)%len(lanes)
+                candidate=next((x for x in ready if x['kind']==lanes[lane]),None)
+                if candidate is not None:
+                    t=candidate;state['cursors']['positioning_lane']=(lane+1)%len(lanes);break
         elif canary is None and slot==3 and any(candidate['kind'] in DART_KINDS for candidate in ready):
             other=[candidate for candidate in ready if candidate['kind'] not in DART_KINDS]
             if other:
@@ -756,9 +779,18 @@ def _collect(state,bootstrap,*,max_requests,now,fetch,sleep,deadline,source_kind
             t=next((candidate for candidate in ready if candidate['kind']==preferred),t)
         key=s.digest(t); host=urlsplit(t['url']).hostname
         status,headers,body=fetch(t); sent+=1; state['requests'][host]=state['requests'].get(host,0)+1
+        if t['kind']=='KODEX_PCF' and status==200:
+            sleep(1.5)
         state['cursors']['reference_request_slot']=(slot+1)%5
         empty_finra=t['kind']=='FINRA_DAILY' and status==204 and not body
         if empty_finra:status,body=200,b'[]'
+        if status==200 and t['kind']=='KODEX_PCF' and s.kodex_empty_snapshot(body,t):
+            state['checked'][key]=dict(status='ISSUER_EMPTY_ON_REQUESTED_DATE',task=t,
+                checked_at=now.isoformat(),retry_at=(now+timedelta(days=30)).isoformat(),
+                response_sha256=hashlib.sha256(body).hexdigest())
+            state['pending']=[x for x in state['pending'] if s.digest(x)!=key]
+            state['cooldowns'].pop(host,None)
+            continue
         reason=None
         if status==200:
             try: s.validate_response(t,body)

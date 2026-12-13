@@ -211,6 +211,9 @@ def primary_filing_context(parent,body,child):
 
 def task(kind, entity='', day='', page=0):
     """Only fixed official endpoints; discovered notices have narrow URL scopes."""
+    if kind.startswith('POS_'):
+        from .positioning_sources import task as positioning_task
+        return positioning_task(kind, entity, day, page)
     if day:
         date.fromisoformat(day)
     if type(page) is not int or not 0 <= page <= 10000:
@@ -415,6 +418,17 @@ def html(body):
     try: text=body.decode('utf-8-sig')
     except UnicodeDecodeError: text=body.decode('cp949')
     parser=Tables(); parser.feed(text); return parser
+
+
+def kodex_empty_snapshot(body,request):
+    """An issuer-confirmed empty day is a coverage gap, not an empty portfolio."""
+    try:
+        pdf=json.loads(body).get('pdf')
+    except (ValueError,TypeError,AttributeError):
+        return False
+    return (isinstance(pdf,dict) and pdf.get('gijunYMD')==request['requested_date'].replace('-','')
+            and pdf.get('list')==[] and type(pdf.get('nowCnt')) is int and pdf['nowCnt']==0
+            and type(pdf.get('totalCnt')) is int and pdf['totalCnt']==0)
 
 
 def kodex_holdings(body,request):
@@ -630,6 +644,9 @@ def validate_response(request, body):
     validate_task(request)
     limit=response_limit(request)
     if not isinstance(body,bytes) or not body or (limit is not None and len(body)>limit): raise ValueError('Reference body bound')
+    if request['kind'].startswith('POS_'):
+        from .positioning_sources import validate_response as validate_positioning
+        return validate_positioning(request, body)
     kind=request['kind']
     if kind=='DART_MASTER':dart_listed_corporations(body)
     elif kind=='DART_MULTI':

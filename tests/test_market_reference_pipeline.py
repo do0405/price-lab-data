@@ -847,6 +847,36 @@ def test_kodex_recovery_uses_desktop_with_stable_legacy_task_validation():
     assert sum(t['kind']=='KODEX_PCF' for t in state['pending'])<=8
 
 
+def test_kodex_confirmed_empty_retains_gap_without_blocking_other_dates():
+    now=datetime(2026,12,12,tzinfo=timezone.utc)
+    boot=dict(through='2026-12-11',kr_sessions=['2026-12-11'],us_month_ends=[],ciks=[])
+    state=p.initial_state(boot['through'])
+    def fetch(t):
+        return 200,{},s.canonical({'pdf':{'gijunYMD':t['requested_date'].replace('-',''),
+                                          'list':[],'nowCnt':0,'totalCnt':0}}).encode()
+    delays=[]
+    result=p.collect(state,boot,now=now,max_requests=2,fetch=fetch,source_kinds=['KODEX_PCF'],sleep=delays.append)
+    assert result['requests']==2 and not result['records']
+    assert delays==[1.5,1.5]
+    gaps=[v for v in result['state']['checked'].values() if v['status']=='ISSUER_EMPTY_ON_REQUESTED_DATE']
+    assert {v['task']['entity'] for v in gaps}==set(s.KODEX_FUNDS)
+    assert all(v['retry_at'].startswith('2027-01-11') and len(v['response_sha256'])==64 for v in gaps)
+    assert 'www.samsungfund.com' not in result['state']['cooldowns']
+
+
+def test_kodex_only_uses_remaining_queue_slot_without_displacing_old_requests(monkeypatch):
+    monkeypatch.setattr(s,'MAX_PENDING_TASKS',3)
+    now=datetime(2026,12,12,tzinfo=timezone.utc)
+    boot=dict(through='2026-12-11',kr_sessions=['2026-12-11'],us_month_ends=[],ciks=[])
+    state=p.initial_state(boot['through'])
+    held=[s.task('KRX_INDEX',market,'2026-12-10') for market in ('kospi','kosdaq')]
+    state['pending']=held[:]
+    p.plan(state,boot,now,prioritize_kodex=True)
+    assert len(state['pending'])==3
+    assert all(t in state['pending'] for t in held)
+    assert sum(t['kind']=='KODEX_PCF' for t in state['pending'])==1
+
+
 def test_kind_directory_records_unchanged_bytes_on_next_korean_observation_day():
     from datetime import timedelta
     body='<table><tr><td>종목코드</td><td>업종</td></tr><tr><td>005930</td><td>반도체</td></tr></table>'.encode()
