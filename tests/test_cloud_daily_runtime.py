@@ -12,6 +12,18 @@ def pipeline_module():
     return module
 
 
+def test_identity_checks_run_on_code_changes_and_before_daily_collection():
+    workflows=Path(__file__).resolve().parents[1]/'.github'/'workflows'
+    change=(workflows/'price-identity.yml').read_text(encoding='utf-8')
+    daily=(workflows/'daily-prices.yml').read_text(encoding='utf-8')
+    assert '  push:' in change and '  pull_request:' in change
+    assert 'contents: read' in change and 'persist-credentials: false' in change
+    assert all(token not in change for token in ('secrets.', 'contents: write','pull_request_target:'))
+    suite='tests/test_cloud_daily_runtime.py'
+    assert suite in change.split('jobs:')[1]
+    assert daily.index(suite)<daily.index('python scripts/price_pipeline.py')
+
+
 @pytest.mark.parametrize('change',[
     {'symbols':['MIR']},{'symbols':['SPY','SPY']},{'asof':'today'},
     {'start':'2024-01-05'},{'end':'2024-01-04T00:00:00Z'},{'feed':'iex'}])
