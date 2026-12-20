@@ -1,5 +1,5 @@
 """DB-free optional observations; core price and legacy signed mappings stay fixed."""
-from datetime import datetime
+from datetime import date, datetime, timedelta
 import math
 
 # Source coverage, not a strategy's exchange filter. TXSE is a registered NMS
@@ -17,6 +17,61 @@ ASSET_METADATA={
     'active_at_collection':'BOOLEAN','broker_tradable':'BOOLEAN',
     'universe_source':'VARCHAR','observed_at':'TIMESTAMPTZ',
 }
+
+
+def validate_us_asset_identities(records):
+    """Within one active snapshot, both symbol and provider ID must be unique.
+
+    A cumulative directory may retain old aliases from earlier observations.
+    Those are not evidence of simultaneous ownership.
+    """
+    by_symbol={};by_id={}
+    for row in records:
+        if row.get('market')!='us' or row.get('active_at_collection') is not True:
+            continue
+        asset=row.get('provider_asset_id')
+        if asset is None:
+            continue
+        symbol=row['symbol']
+        stamp=row.get('observed_at')
+        if (not isinstance(asset,str) or not asset.strip()
+                or by_symbol.setdefault((stamp,symbol),asset)!=asset
+                or by_id.setdefault((stamp,asset),symbol)!=symbol):
+            raise ValueError('Ambiguous active US asset identity')
+
+
+def validate_us_query(query,rows):
+    """Bind raw daily bars to the submitted symbols, feed and session range."""
+    def day(value):
+        if not isinstance(value,str) or date.fromisoformat(value).isoformat()!=value:
+            raise ValueError('Invalid Alpaca query date')
+        return value
+
+    if (not isinstance(query,dict) or query.get('adjustment')!='raw'
+            or query.get('timeframe')!='1Day' or query.get('feed') not in ('sip','iex')):
+        raise ValueError('Invalid Alpaca daily query')
+    symbols=query.get('symbols')
+    if isinstance(symbols,str):
+        symbols=symbols.split(',')
+    if (not isinstance(symbols,list) or not symbols
+            or any(not isinstance(s,str) or not s or s!=s.strip() or ',' in s for s in symbols)
+            or len(set(symbols))!=len(symbols)):
+        raise ValueError('Invalid Alpaca query symbols')
+    requested=set(symbols)
+    if query.get('asof')!='-':
+        day(query.get('asof'))
+    start=day(query.get('start'))
+    end=query.get('end')
+    # Legacy day labels are inclusive. The current provider sends the next
+    # UTC midnight, which is still the previous session in New York.
+    if isinstance(end,str) and end.endswith('T00:00:00Z'):
+        end=(date.fromisoformat(day(end[:-10]))-timedelta(days=1)).isoformat()
+    else:
+        end=day(end)
+    for row in rows:
+        if (row['market']!='us' or row['symbol'] not in requested or row['currency']!='USD'
+                or not start<=row['session_date']<=end or row.get('feed') not in (None,query['feed'])):
+            raise ValueError('US bar outside Alpaca query scope')
 
 
 def validate_metadata(row,contract):

@@ -42,6 +42,9 @@ def _days(values):
 
 def _asset_records(frame):
     if not isinstance(frame,pd.DataFrame) or not set(ASSET_COLUMNS)<=set(frame):raise ValueError('Incomplete asset observations')
+    if 'provider_asset_id' in frame and frame.market.eq('us').any():
+        from .price_contract import validate_us_asset_identities
+        validate_us_asset_identities(_native(frame.to_dict('records')))
     return _native(frame.drop_duplicates(['market','symbol'],keep='last')[metadata_columns(frame,ASSET_COLUMNS,ASSET_METADATA)].to_dict('records'))
 
 
@@ -76,7 +79,13 @@ def _part(batch,market,days,action_start):
                 or query.get('feed') not in ('sip','iex')):
             raise ValueError('Alpaca raw query provenance required before daily publication')
         provenance['alpaca_query']=query
+        if batch.bars.attrs.get('alpaca_query',query)!=query:
+            raise ValueError('Conflicting Alpaca raw queries')
+        provenance['us_identity_checked']=True
     rows=_native(frame[metadata_columns(frame,RAW_COLUMNS,BAR_METADATA)].to_dict('records'))
+    if market=='us' and provenance.get('us_identity_checked'):
+        from .price_contract import validate_us_query
+        validate_us_query(provenance.get('alpaca_query'),rows)
     supplements=frame.is_supplement.tolist() if 'is_supplement' in frame else [None]*len(rows)
     for row,supplementary in zip(rows,supplements):
         if supplementary is not None and not pd.isna(supplementary):
@@ -223,7 +232,11 @@ def collect_delta(providers,prior_payload=None,bootstrap=None,now=None,
                 parts.append(part)
                 for asset in part['assets']:
                     key=(asset['market'],asset['symbol'])
-                    universe[key]={**universe.get(key,{}),**{k:v for k,v in asset.items() if v is not None}}
+                    prior_asset=universe.get(key,{})
+                    if market=='us' and asset.get('observed_at') and asset['observed_at']!=prior_asset.get('observed_at'):
+                        # Never attach yesterday's provider ID to today's incomplete record.
+                        prior_asset={k:v for k,v in prior_asset.items() if k not in ASSET_METADATA}
+                    universe[key]={**prior_asset,**{k:v for k,v in asset.items() if v is not None}}
             if market=='kr' and deferred_kr_days:
                 if market in audit_before:state['audit_cursor'][market]=audit_before[market]
                 else:state['audit_cursor'].pop(market,None)
