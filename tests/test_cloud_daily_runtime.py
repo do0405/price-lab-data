@@ -12,6 +12,64 @@ def pipeline_module():
     return module
 
 
+@pytest.mark.parametrize('change',[
+    {'symbols':['MIR']},{'symbols':['SPY','SPY']},{'asof':'today'},
+    {'start':'2024-01-05'},{'end':'2024-01-04T00:00:00Z'},{'feed':'iex'}])
+def test_authenticated_raw_rows_must_match_the_requested_identity(change):
+    from price_lab.daily_delta_codec import validate_payload
+    from test_daily_delta_codec import payload
+    item=payload()
+    part=item['parts'][0]
+    query=dict(symbols=['SPY'],start='2024-01-04',end='2024-01-05T00:00:00Z',
+               timeframe='1Day',asof='2024-01-05',feed='sip',adjustment='raw')
+    part['bars'][0].update(source='alpaca',feed='sip')
+    part['provenance'].update(us_identity_checked=True,alpaca_query=query)
+    validate_payload(item)
+    query.update(change)
+    with pytest.raises(ValueError):
+        validate_payload(item)
+
+
+@pytest.mark.parametrize('symbol,asset',[('VRT','two'),('MIR','one')])
+def test_active_snapshot_has_one_asset_per_symbol_and_one_symbol_per_asset(symbol,asset):
+    import pandas as pd
+    from price_lab.daily_delta_collect import _asset_records
+    from price_lab.price_contract import validate_us_asset_identities
+    row=dict(market='us',symbol='VRT',name='issuer',exchange='NYSE',active_at_collection=True,
+             observed_at='2025-01-03T12:00:00Z',provider_asset_id='one')
+    other=dict(row,symbol=symbol,provider_asset_id=asset)
+    with pytest.raises(ValueError,match='Ambiguous active'):
+        _asset_records(pd.DataFrame([row,other]))
+    validate_us_asset_identities([row,dict(other,observed_at='2025-01-06T12:00:00Z')])
+
+
+def test_active_snapshot_is_checked_before_combining_with_old_directory():
+    import pandas as pd
+    from price_lab.providers import Providers
+    class Ambiguous:
+        def fetch_assets(self,market):
+            return pd.DataFrame([dict(market=market,symbol='NEW',provider_asset_id=asset,
+                observed_at='2025-01-06T12:00:00Z',active_at_collection=True) for asset in ('a','b')])
+    with pytest.raises(ValueError,match='Ambiguous active'):
+        Providers(alpaca=Ambiguous()).fetch_market_part('us',[pd.Timestamp('2025-01-03')],pd.DataFrame())
+
+
+def test_incomplete_new_snapshot_does_not_inherit_the_previous_asset_id(monkeypatch):
+    from test_daily_delta_collect import Provider,bootstrap,calendar,NOW
+    class Refresh(Provider):
+        def fetch_market_part(self,market,sessions,assets,**kw):
+            batch=super().fetch_market_part(market,sessions,assets,**kw)
+            if market=='us':
+                batch.assets.loc[batch.assets.symbol=='OLD',['observed_at','provider_asset_id']]=[
+                    '2024-01-06T09:00:00Z',None]
+            return batch
+    seed=bootstrap()
+    seed['assets'][-1].update(provider_asset_id='old-owner',observed_at='2024-01-04T12:00:00Z')
+    result=calendar(monkeypatch).collect_delta(Refresh(),bootstrap=seed,now=NOW)
+    last=next(r for r in result['state']['assets'] if r['symbol']=='OLD')
+    assert last['observed_at']=='2024-01-06T09:00:00Z' and not last.get('provider_asset_id')
+
+
 def test_six_hour_check_reads_only_authenticated_latest_package(monkeypatch,tmp_path):
     from price_lab import daily_delta_collect as c,daily_delta_transport as t
     events=[]
@@ -74,6 +132,10 @@ def test_alpaca_raw_query_survives_authenticated_daily_publication(tmp_path,monk
     assert query['symbols']==raw['symbols'].split(',')
     assert all(query[k]==raw[k] for k in ('timeframe','start','end','feed','asof','adjustment'))
     assert all(r['asof']==query['asof'] for r in requests)
+    batch.provenance['alpaca_query']=dict(retained_query,asof='-')
+    with pytest.raises(ValueError,match='Conflicting'):
+        _part(batch,'us',sessions,sessions[0])
+    batch.provenance.pop('alpaca_query')
     batch.bars.attrs.pop('alpaca_query')
     with pytest.raises(ValueError,match='query provenance required'):
         _part(batch,'us',sessions,sessions[0])

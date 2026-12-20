@@ -170,6 +170,12 @@ def validate_payload(payload):
             if not isinstance(row['currency'],str) or not isinstance(row['source'],str):raise ValueError('Invalid raw bar source/currency')
             if 'is_supplement' in row and type(row['is_supplement']) is not bool:raise ValueError('Invalid supplement lineage')
         if covered!=set(days):raise ValueError('Missing completed session bars')
+        if market=='us' and 'us_identity_checked' in part['provenance']:
+            from .price_contract import validate_us_asset_identities,validate_us_query
+            if part['provenance']['us_identity_checked'] is not True:
+                raise ValueError('Invalid US identity check')
+            validate_us_asset_identities(part['assets'])
+            validate_us_query(part['provenance'].get('alpaca_query'),part['bars'])
     if not isinstance(payload['reference_raw'],list):raise ValueError('Reference records required')
     ref_seen=set()
     for row in payload['reference_raw']:

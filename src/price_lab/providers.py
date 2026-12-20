@@ -498,6 +498,9 @@ class Providers:
         actions=[];deferred=[];universe=assets.copy()
         if market in ('us','crypto'):
             active=self.alpaca.fetch_assets(market)
+            if market=='us':
+                from .price_contract import validate_us_asset_identities
+                validate_us_asset_identities(active.astype(object).where(active.notna(),None).to_dict('records'))
             universe=pd.concat([universe,active],ignore_index=True).drop_duplicates(['market','symbol'],keep='last')
             if market=='crypto':universe=universe.loc[~universe.symbol.isin(RETIRED_CRYPTO_PAIRS)]
             symbols=sorted(set(universe.symbol)|set(BENCHMARKS[market]))
