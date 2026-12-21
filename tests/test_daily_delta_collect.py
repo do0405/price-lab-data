@@ -46,6 +46,29 @@ def calendar(monkeypatch,days=None):
     return c
 
 
+def test_repeated_pages_preserve_complete_observation_but_reject_conflicts(monkeypatch):
+    c=calendar(monkeypatch)
+    days=[pd.Timestamp('2024-01-02')]
+    batch=Provider().fetch_market_part('us',days,pd.DataFrame(bootstrap()['assets']))
+    original=batch.bars.copy()
+    batch.bars.loc[len(original)]=original.iloc[0]
+    assert len(c._part(batch,'us',days,days[0])['bars'])==len(original)
+    batch.bars.loc[len(original),'volume']+=1
+    with pytest.raises(ValueError,match='identity/session'):
+        c._part(batch,'us',days,days[0])
+
+
+def test_asset_snapshot_order_does_not_restore_retired_id(monkeypatch):
+    c=calendar(monkeypatch)
+    row=dict(market='us',symbol='A',name='A',exchange='NYSE',active_at_collection=True)
+    newer=dict(row,provider_asset_id='new',observed_at='2025-01-01T00:00:00Z')
+    older=dict(row,provider_asset_id='old',observed_at='2024-01-01T00:00:00Z')
+    for rows in ([newer,older],[older,newer]):
+        assert c._asset_records(pd.DataFrame(rows))[0]['provider_asset_id']=='new'
+    with pytest.raises(ValueError,match='Ambiguous'):
+        c._asset_records(pd.DataFrame([newer,dict(older,observed_at=newer['observed_at'])]))
+
+
 def test_missing_sessions_overlap_assets_and_chain_are_db_free(monkeypatch):
     import requests
     c=calendar(monkeypatch);p=Provider();original=bootstrap();before=copy.deepcopy(original)

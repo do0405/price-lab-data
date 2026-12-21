@@ -45,6 +45,12 @@ def _asset_records(frame):
     if 'provider_asset_id' in frame and frame.market.eq('us').any():
         from .price_contract import validate_us_asset_identities
         validate_us_asset_identities(_native(frame.to_dict('records')))
+    if 'observed_at' in frame and frame.duplicated(['market','symbol']).any():
+        # A retry may return an older inactive observation last. Resolve only
+        # timestamped snapshots, after checking same-snapshot ownership.
+        stamps=pd.to_datetime(frame.observed_at,utc=True,errors='raise',format='mixed')
+        latest=stamps.groupby([frame.market,frame.symbol]).transform('max')
+        frame=frame[latest.isna() | stamps.eq(latest)]
     return _native(frame.drop_duplicates(['market','symbol'],keep='last')[metadata_columns(frame,ASSET_COLUMNS,ASSET_METADATA)].to_dict('records'))
 
 
@@ -61,6 +67,10 @@ def _part(batch,market,days,action_start):
         labels.append(str(stamp.date()))
     frame['session_date']=labels
     expected={str(d.date()) for d in days}
+    # Overlapping source pages may repeat a complete observation. Include
+    # every column, including lineage; conflicting duplicates still fail.
+    if frame.duplicated(['market','symbol','session_date']).any():
+        frame=frame.drop_duplicates()
     if set(frame.session_date)!=expected or set(frame.market)!={market} or frame.duplicated(['market','symbol','session_date']).any():raise ValueError('Raw bar identity/session mismatch')
     for symbol in BENCHMARKS[market]:
         benchmark=frame[frame.symbol==symbol]
@@ -233,6 +243,9 @@ def collect_delta(providers,prior_payload=None,bootstrap=None,now=None,
                 for asset in part['assets']:
                     key=(asset['market'],asset['symbol'])
                     prior_asset=universe.get(key,{})
+                    if market=='us' and prior_asset.get('observed_at') and asset.get('observed_at'):
+                        if pd.to_datetime(asset['observed_at'],utc=True)<pd.to_datetime(prior_asset['observed_at'],utc=True):
+                            continue
                     if market=='us' and asset.get('observed_at') and asset['observed_at']!=prior_asset.get('observed_at'):
                         # Never attach yesterday's provider ID to today's incomplete record.
                         prior_asset={k:v for k,v in prior_asset.items() if k not in ASSET_METADATA}
