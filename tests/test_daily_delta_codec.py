@@ -24,6 +24,8 @@ def test_authenticated_package_roundtrip_and_canonical_digest(tmp_path):
     from price_lab import daily_delta_codec as c
     original=payload();path=tmp_path/'daily.pldelta';result=c.seal_package(original,path,b'x'*32)
     assert c.open_package(path,b'x'*32)==original
+    decoded,identity=c.open_package_with_identity(path,b'x'*32)
+    assert decoded==original and identity['package_sha256']==result['package_sha256']
     assert result['package_sha256']==c.package_digest(original)
     assert result['package_sha256']==c.package_digest(dict(reversed(list(original.items()))))
     assert result['sequence']==1 and result['stream_id']=='price-daily-v1'

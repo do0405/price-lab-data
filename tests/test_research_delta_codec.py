@@ -22,8 +22,10 @@ def payload():
 
 def test_authenticated_roundtrip_and_tamper(tmp_path):
     p=payload();path=tmp_path/'research.pldelta';key=b'x'*32
-    codec.seal_package(p,path,key)
+    sealed=codec.seal_package(p,path,key)
     assert codec.open_package(path,key)==p
+    decoded,identity=codec.open_package_with_identity(path,key)
+    assert decoded==p and identity['package_sha256']==sealed['package_sha256']
     raw=bytearray(path.read_bytes());raw[-1]^=1;path.write_bytes(raw)
     with pytest.raises(ValueError,match='authentication'):codec.open_package(path,key)
 

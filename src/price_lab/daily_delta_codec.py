@@ -212,11 +212,15 @@ def _loads(raw):
 def seal_package(payload,path,key):
     validate_payload(payload);raw=_canonical(payload)
     if len(raw)>MAX_RAW_BYTES:raise ValueError('Package raw size limit exceeded')
+    return _seal_validated(payload,raw,path,key,magic=MAGIC,identity=_IDENTITY,max_header_bytes=MAX_HEADER_BYTES)
+
+
+def _seal_validated(payload,raw,path,key,*,magic,identity,max_header_bytes):
     digest=hashlib.sha256(raw).hexdigest()
-    public={k:payload[k] for k in _IDENTITY};public['package_sha256']=digest
+    public={k:payload[k] for k in identity};public['package_sha256']=digest
     header=_canonical(public)
-    if len(header)>MAX_HEADER_BYTES:raise ValueError('Package header limit exceeded')
-    aad=MAGIC+struct.pack('>I',len(header))+header;nonce=os.urandom(12)
+    if len(header)>max_header_bytes:raise ValueError('Package header limit exceeded')
+    aad=magic+struct.pack('>I',len(header))+header;nonce=os.urandom(12)
     encrypted=aad+nonce+AESGCM(_key(key)).encrypt(nonce,gzip.compress(raw,compresslevel=3,mtime=0),aad)
     path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
     temporary=None
@@ -230,6 +234,10 @@ def seal_package(payload,path,key):
 
 
 def open_package(path,key):
+    return open_package_with_identity(path,key)[0]
+
+
+def open_package_with_identity(path,key):
     path=Path(path)
     if path.stat().st_size>MAX_RAW_BYTES+MAX_RAW_BYTES//1000+MAX_HEADER_BYTES+128:raise ValueError('Package ciphertext size limit exceeded')
     with path.open('rb') as stream:
@@ -246,10 +254,14 @@ def open_package(path,key):
         with gzip.GzipFile(fileobj=io.BytesIO(compressed),mode='rb') as source:raw=source.read(MAX_RAW_BYTES+1)
     except (OSError,EOFError):raise ValueError('Invalid authenticated package compression') from None
     if len(raw)>MAX_RAW_BYTES:raise ValueError('Package raw size limit exceeded')
-    payload=validate_payload(_loads(raw))
-    expected={k:payload[k] for k in _IDENTITY};expected['package_sha256']=hashlib.sha256(_canonical(payload)).hexdigest()
+    return _authenticated_payload(raw,public,_IDENTITY,validate_payload)
+
+
+def _authenticated_payload(raw,public,identity,validate):
+    payload=validate(_loads(raw))
+    expected={k:payload[k] for k in identity};expected['package_sha256']=hashlib.sha256(_canonical(payload)).hexdigest()
     if public!=expected:raise ValueError('Package header/payload identity mismatch')
-    return payload
+    return payload,expected
 
 
 def _bootstrap_body(body):

@@ -97,9 +97,10 @@ def select_kr_price_bars(frame):
     work=work.sort_values(['_trade','_priority','_stamp','revision_id','source_sha256'],
         ascending=[False,True,False,False,False],na_position='last',kind='stable')
     keys=['market','symbol','session_date'] if 'market' in work else ['symbol','session_date']
-    result=work.drop_duplicates(keys).drop(columns=['_problem','_nontrade','_priority','_trade','_stamp'])
+    result=work.drop_duplicates(keys).copy()
     if 'is_tradable_bar' in result:
-        result['is_tradable_bar']=[kr_bar_problem(r) is None for r in result.to_dict('records')]
+        result['is_tradable_bar']=result['_trade']
+    result=result.drop(columns=['_problem','_nontrade','_priority','_trade','_stamp'])
     result=result.sort_values(keys,kind='stable').reset_index(drop=True)
     result.attrs=dict(frame.attrs)
     return result

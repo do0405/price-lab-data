@@ -11,13 +11,14 @@ import json
 import os
 import re
 from pathlib import Path
+import tempfile
 import time
 from urllib.parse import urlsplit
 
 import requests
 
 from . import market_reference_sources as s
-from .research_delta_codec import seal_package, open_package, package_digest
+from .research_delta_codec import seal_package, open_package_with_identity, package_digest
 from .research_ownership import ResearchOwner, read_control
 from .daily_delta_transport import _api
 
@@ -218,7 +219,11 @@ def load(head, directory, *, key=None, token=None):
         assets=[a for a in release.get('assets',[]) if a.get('name')==ASSET]
         if len(assets)!=1 or type(assets[0]['size']) is not int or assets[0]['size']<=0: raise ValueError('Reference asset contract mismatch')
         asset=assets[0]; url=f"https://api.github.com/repos/do0405/price-lab-data/releases/assets/{int(asset['id'])}"
-        partial=path.with_suffix('.working')
+        # Each downloader owns its temporary file. A concurrent reader may
+        # install the same authenticated head without changing these bytes.
+        descriptor,temporary=tempfile.mkstemp(prefix=path.name+'.',suffix='.working',dir=directory)
+        os.close(descriptor)
+        partial=Path(temporary)
         try:
             headers={'Accept':'application/octet-stream','Cache-Control':'no-cache'}
             credential=token or os.environ.get('GITHUB_TOKEN')
@@ -235,12 +240,16 @@ def load(head, directory, *, key=None, token=None):
                 with requests.get(target,timeout=(20,90),allow_redirects=False,stream=True) as response:
                     if response.status_code!=200: raise RuntimeError(f'Reference asset HTTP {response.status_code}')
                     _save_response(response,partial,asset['size'])
-            payload=open_package(partial,key or os.environ.get('PRICE_DATA_KEY'))
-            _check_head(payload,head); os.replace(partial,path)
+            stamp=_package_file_stamp(partial)
+            payload=read_authenticated_package(partial,head,key=key)
+            if _package_file_stamp(partial)!=stamp:
+                raise ValueError('Reference package changed during authentication')
+            os.replace(partial,path)
+            # If the final directory entry changed, authenticate that entry.
+            return payload if _package_file_stamp(path)==stamp else read_authenticated_package(path,head,key=key)
         finally:
             if partial.exists(): partial.unlink()
-    payload=open_package(path,key or os.environ.get('PRICE_DATA_KEY')); _check_head(payload,head)
-    return payload
+    return read_authenticated_package(path,head,key=key)
 
 
 def _save_response(response,path,expected):
@@ -253,8 +262,16 @@ def _save_response(response,path,expected):
     if total!=expected: raise ValueError('Truncated reference download')
 
 
-def _check_head(payload,head):
-    if payload['stream_id']!=s.STREAM or payload['sequence']!=head['sequence'] or package_digest(payload)!=head['package_sha256']: raise ValueError('Authenticated reference head mismatch')
+def _package_file_stamp(path):
+    state=path.stat()
+    return state.st_dev,state.st_ino,state.st_size,state.st_mtime_ns
+
+
+def read_authenticated_package(path,head,*,key=None):
+    payload,identity=open_package_with_identity(path,key or os.environ.get('PRICE_DATA_KEY'))
+    if identity['stream_id']!=s.STREAM or identity['sequence']!=head['sequence'] or identity['package_sha256']!=head['package_sha256']:
+        raise ValueError('Authenticated reference head mismatch')
+    return payload
 
 
 def publish(payload,directory,owner,*,key=None):
@@ -279,8 +296,7 @@ def publish(payload,directory,owner,*,key=None):
     # Verify uploaded bytes before committing a canonical head. Never reuse the
     # just-sealed local file as evidence of a successful remote upload.
     check=Path(directory)/'remote-check'; check.mkdir(exist_ok=True)
-    verified=load(head,check,key=key)
-    if package_digest(verified)!=digest: raise ValueError('Reference upload read-back mismatch')
+    load(head,check,key=key)
     owner.commit_head(payload)
     for item in check.iterdir():
         if item.is_file() and item.name==name+'.pldelta': item.unlink()

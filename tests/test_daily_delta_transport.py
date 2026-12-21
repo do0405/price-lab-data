@@ -16,6 +16,24 @@ def metadata(sequence=1, digest='a'*64, previous=None):
             browser_download_url='https://github.com/do0405/price-lab-data/releases/download/'+tag+'/'+t.ASSET)])
 
 
+def test_resume_requires_release_ciphertext_and_keeps_original(tmp_path):
+    import hashlib
+    from price_lab import daily_delta_transport as t
+    release = metadata()
+    cipher = b'12345678'
+    digest = hashlib.sha256(cipher).hexdigest()
+    release['body'] = json.dumps(dict(json.loads(release['body']), ciphertext_sha256=digest))
+    path = tmp_path / 'daily-suffix-old' / '0' / t.ASSET
+    path.parent.mkdir(parents=True)
+    for invalid in (b'123', b'12345679'):
+        path.write_bytes(invalid)
+        assert t._retained_downloads(tmp_path, [release]) == {}
+    path.write_bytes(cipher)
+    assert t._retained_downloads(tmp_path, [release]) == {digest:path}
+    assert t._retained_downloads(tmp_path, [metadata()]) == {}
+    assert path.read_bytes() == cipher
+
+
 def test_discovery_ignores_legacy_full_databases_and_orders_deltas(monkeypatch):
     from price_lab import daily_delta_transport as t
     rows=[metadata(2,'c'*64,'a'*64),dict(id=9,tag_name='data-00000006-old'),metadata()]

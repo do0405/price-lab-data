@@ -348,6 +348,22 @@ def _kis_shared_policy(client):
     return kis_request_policy if kis_request_policy.active(getattr(client,'session',None)) else None
 
 
+def kis_raw_chart(kis,symbol,start,end):
+    return kis._get('/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice','FHKST03010100',{
+        'FID_COND_MRKT_DIV_CODE':'J','FID_INPUT_ISCD':symbol,'FID_INPUT_DATE_1':start.strftime('%Y%m%d'),
+        'FID_INPUT_DATE_2':end.strftime('%Y%m%d'),'FID_PERIOD_DIV_CODE':'D','FID_ORG_ADJ_PRC':'1'})
+
+
+def kis_raw_bar(record,symbol,day,source):
+    values={k:_number(record[v]) for k,v in [('open','stck_oprc'),('high','stck_hgpr'),('low','stck_lwpr'),
+                                            ('close','stck_clpr'),('volume','acml_vol'),('turnover','acml_tr_pbmn')]}
+    return dict(market='kr',symbol=symbol,session_date=day,**values,
+                vwap=values['turnover']/values['volume'] if values['volume'] else None,currency='KRW',source=source,
+                turnover_method='exact_kis_acml_tr_pbmn',vwap_method='turnover_div_volume',retrieved_at=datetime.now(timezone.utc).isoformat(),
+                unit_change_code=record.get('flng_cls_code'),price_adjustment_rate=_number(record['prtt_rate']) if record.get('prtt_rate') not in (None,'') else None,
+                is_tradable_bar=bool(values['volume']>0 and all(values[c]>0 for c in ('open','high','low','close'))))
+
+
 class KisProvider:
     BASE='https://openapi.koreainvestment.com:9443'
     def __init__(self,key=None,secret=None,client=None):
@@ -412,7 +428,7 @@ class KisProvider:
             start=min(wanted);last=max(wanted)
             while start<=last:
                 end=min(last,start+pd.Timedelta(days=89))
-                response=self._get('/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice','FHKST03010100',{'FID_COND_MRKT_DIV_CODE':'J','FID_INPUT_ISCD':symbol,'FID_INPUT_DATE_1':start.strftime('%Y%m%d'),'FID_INPUT_DATE_2':end.strftime('%Y%m%d'),'FID_PERIOD_DIV_CODE':'D','FID_ORG_ADJ_PRC':'1'})
+                response=kis_raw_chart(self,symbol,start,end)
                 records=response.get('output2')
                 if not isinstance(records,list) or not records:raise ProviderError('KIS empty benchmark chart')
                 if len(records)>=100:raise ProviderError('KIS raw chart may be truncated')
@@ -420,11 +436,7 @@ class KisProvider:
                     day=pd.to_datetime(r.get('stck_bsop_date'),format='%Y%m%d',errors='raise')
                     if not start<=day<=end:raise ProviderError('KIS raw chart date outside request')
                     if day not in wanted:continue
-                    values={k:_number(r[v]) for k,v in [('open','stck_oprc'),('high','stck_hgpr'),('low','stck_lwpr'),('close','stck_clpr'),('volume','acml_vol'),('turnover','acml_tr_pbmn')]}
-                    rows.append(dict(market='kr',symbol=symbol,session_date=day,**values,vwap=values['turnover']/values['volume'] if values['volume'] else None,currency='KRW',source='kis_stock_raw',
-                        turnover_method='exact_kis_acml_tr_pbmn',vwap_method='turnover_div_volume',retrieved_at=datetime.now(timezone.utc).isoformat(),
-                        unit_change_code=r.get('flng_cls_code'),price_adjustment_rate=_number(r['prtt_rate']) if r.get('prtt_rate') not in (None,'') else None,
-                        is_tradable_bar=bool(values['volume']>0 and all(values[c]>0 for c in ('open','high','low','close')))))
+                    rows.append(kis_raw_bar(r,symbol,day,'kis_stock_raw'))
                 start=end+pd.Timedelta(days=1)
         frame=pd.DataFrame(rows)
         if not frame.empty and frame.duplicated(['symbol','session_date']).any():raise ProviderError('Duplicate KIS raw chart key')

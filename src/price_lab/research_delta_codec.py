@@ -8,12 +8,12 @@ import os
 from pathlib import Path
 import re
 import struct
-import tempfile
 from urllib.parse import urlsplit,parse_qs
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from .daily_delta_codec import _canonical,_key,_fields,_hash,_date,_instant,_dates,_json_tree,_loads
+from .daily_delta_codec import (_canonical,_key,_fields,_hash,_date,_instant,_dates,_json_tree,_loads,
+                               _seal_validated,_authenticated_payload)
 
 MAGIC=b'PLRSH001'
 MAX_HEADER_BYTES=4096
@@ -192,24 +192,14 @@ def open_bootstrap(path,key):
 def seal_package(payload,path,key):
     validate_payload(payload);raw=_canonical(payload)
     if payload['stream_id']!='market-reference-v1' and len(raw)>MAX_RAW_BYTES:raise ValueError('Package raw size limit exceeded')
-    digest=hashlib.sha256(raw).hexdigest()
-    public={k:payload[k] for k in _IDENTITY};public['package_sha256']=digest
-    header=_canonical(public)
-    if len(header)>MAX_HEADER_BYTES:raise ValueError('Package header limit exceeded')
-    aad=MAGIC+struct.pack('>I',len(header))+header;nonce=os.urandom(12)
-    encrypted=aad+nonce+AESGCM(_key(key)).encrypt(nonce,gzip.compress(raw,compresslevel=3,mtime=0),aad)
-    path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
-    temporary=None
-    try:
-        with tempfile.NamedTemporaryFile(dir=path.parent,prefix='.delta-',delete=False) as stream:
-            temporary=Path(stream.name);stream.write(encrypted);stream.flush();os.fsync(stream.fileno())
-        os.replace(temporary,path)
-    finally:
-        if temporary is not None and temporary.exists():temporary.unlink()
-    return {**public,'ciphertext_sha256':hashlib.sha256(encrypted).hexdigest(),'size':len(encrypted),'encryption':'AES-256-GCM','compression':'gzip'}
+    return _seal_validated(payload,raw,path,key,magic=MAGIC,identity=_IDENTITY,max_header_bytes=MAX_HEADER_BYTES)
 
 
 def open_package(path,key):
+    return open_package_with_identity(path,key)[0]
+
+
+def open_package_with_identity(path,key):
     path=Path(path)
     oversized=path.stat().st_size>MAX_RAW_BYTES+MAX_RAW_BYTES//1000+MAX_HEADER_BYTES+128
     with path.open('rb') as stream:
@@ -233,9 +223,6 @@ def open_package(path,key):
         with gzip.GzipFile(fileobj=io.BytesIO(compressed),mode='rb') as source:raw=source.read() if market else source.read(MAX_RAW_BYTES+1)
     except (OSError,EOFError):raise ValueError('Invalid authenticated package compression') from None
     if not market and len(raw)>MAX_RAW_BYTES:raise ValueError('Package raw size limit exceeded')
-    payload=validate_payload(_loads(raw))
-    expected={k:payload[k] for k in _IDENTITY};expected['package_sha256']=hashlib.sha256(_canonical(payload)).hexdigest()
-    if public!=expected:raise ValueError('Package header/payload identity mismatch')
-    return payload
+    return _authenticated_payload(raw,public,_IDENTITY,validate_payload)
 
 

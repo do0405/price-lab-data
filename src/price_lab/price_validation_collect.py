@@ -149,6 +149,10 @@ def collect_observations(providers, batch, *, max_symbols=None):
                 if not value.empty:samples.append(value)
             except Exception:pass
         evidence=pd.concat(samples,ignore_index=True) if samples else pd.DataFrame(columns=['symbol','session_date'])
+        # Preserve the previous last-row selection for each key while scanning
+        # the sampled KRX input only once, independent of the number of KIS bars.
+        raw_by_key={(record['symbol'],_day(record['session_date'])):record
+                    for record in frame.loc[frame.symbol.isin(selected)].to_dict('records')}
         rows=[]
         for symbol in selected:
             sample=evidence[evidence.symbol==symbol].sort_values('session_date')
@@ -158,9 +162,8 @@ def collect_observations(providers, batch, *, max_symbols=None):
             for row in sample.to_dict('records'):
                 item=dict(kind=kind,market=batch.market,symbol=symbol,session_date=_day(row['session_date']),
                           source=source,observed_at=observed,status='AVAILABLE')
-                raw=frame[(frame.symbol==symbol)&(frame.session_date.map(_day)==item['session_date'])]
-                if not raw.empty:
-                    original=raw.iloc[-1]
+                original=raw_by_key.get((symbol,item['session_date']))
+                if original is not None:
                     item.update({f'raw_{field}_at_collection':_number(original.get(field)) for field in ('close','volume','turnover')})
                 item.update({field:_number(row.get(field)) for field in ('open','high','low','close','volume','turnover')})
                 rows.append(item)

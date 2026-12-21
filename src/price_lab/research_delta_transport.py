@@ -18,7 +18,8 @@ from urllib.parse import urlsplit
 
 import requests
 from .daily_delta_transport import (
-    PackageDownloadHTTPError, TRANSIENT_DOWNLOAD_HTTP_STATUSES, asset_download_request,
+    PackageDownloadHTTPError, _IncompleteDiscovery, _confirm_catalog, _package_tag,
+    _package_metadata, _list_catalog, _newest_catalog, _download_package,
 )
 
 REPOSITORY='do0405/price-lab-data'
@@ -33,36 +34,14 @@ UNSET=object()
 _DISCOVERY_ATTEMPTS=3
 
 
-class _IncompleteDiscovery(ValueError):
-    def __init__(self,message,*,empty_catalog=False):
-        super().__init__(message)
-        self.empty_catalog=empty_catalog
 
 
 def _confirmed_discovery(discover,*,confirm_empty=False):
-    # A successful HTTP response can be a transient incomplete listing. Each
-    # confirmation starts over; never assemble a log from different snapshots.
-    all_empty=True;last_incomplete=None
-    for attempt in range(_DISCOVERY_ATTEMPTS):
-        try:result=discover()
-        except _IncompleteDiscovery as exc:
-            all_empty=all_empty and exc.empty_catalog
-            if not exc.empty_catalog:last_incomplete=exc
-            if attempt==_DISCOVERY_ATTEMPTS-1:
-                message='Research package catalog unavailable after repeated empty listings' if all_empty else str(last_incomplete or exc)
-                raise ValueError(message) from None
-        else:
-            if result:return result
-            # Empty follow-up responses cannot erase an already observed gap.
-            if last_incomplete is not None:
-                if attempt==_DISCOVERY_ATTEMPTS-1:raise ValueError(str(last_incomplete)) from None
-            elif not confirm_empty or attempt==_DISCOVERY_ATTEMPTS-1:return result
+    return _confirm_catalog(discover,kind='research',attempts=_DISCOVERY_ATTEMPTS,confirm_empty=confirm_empty)
 
 
 def package_tag(sequence,digest):
-    if type(sequence) is not int or sequence<1 or not isinstance(digest,str) or not _HEX.fullmatch(digest):
-        raise ValueError('Invalid research package identity')
-    return f'delta-research-{sequence:012d}-{digest}'
+    return _package_tag(sequence,digest,kind='research')
 
 
 class ResearchAPIHTTPError(RuntimeError):
@@ -99,40 +78,8 @@ def _api(method,path,*,token=None,payload=None,stream=None):
 
 
 def package_metadata(release):
-    if not isinstance(release,dict) or release.get('draft') or release.get('prerelease'):
-        raise ValueError('Only published research packages are accepted')
-    body=release.get('body')
-    if not isinstance(body,str) or len(body.encode('utf-8'))>16000:
-        raise ValueError('Invalid research package description')
-    try:meta=json.loads(body)
-    except (ValueError,TypeError):raise ValueError('Invalid research package description') from None
-    if (not isinstance(meta,dict) or meta.get('purpose')!=PURPOSE or
-            meta.get('schema_version')!=1 or meta.get('ready') is not True or
-            meta.get('stream_id')!='kr-reference-evidence-v1'):
-        raise ValueError('Invalid research package purpose')
-    sequence=meta.get('sequence');digest=meta.get('package_sha256')
-    if release.get('tag_name')!=package_tag(sequence,digest):
-        raise ValueError('Research package tag does not match content identity')
-    previous=meta.get('previous_package_sha256')
-    if ((sequence==1 and previous is not None) or
-            (sequence>1 and (not isinstance(previous,str) or not _HEX.fullmatch(previous)))):
-        raise ValueError('Invalid research package predecessor')
-    cipher=meta.get('ciphertext_sha256')
-    if not isinstance(cipher,str) or not _HEX.fullmatch(cipher):
-        raise ValueError('Invalid research package ciphertext hash')
-    assets=release.get('assets')
-    if not isinstance(assets,list) or len(assets)!=1 or not isinstance(assets[0],dict):
-        raise ValueError('Research package must contain one encrypted payload')
-    asset=assets[0]
-    if (asset.get('name')!=ASSET or type(asset.get('id')) is not int or asset['id']<1
-            or type(asset.get('size')) is not int or not 0<asset['size']<=MAX_ASSET_BYTES):
-        raise ValueError('Invalid research package asset')
-    parsed=urlsplit(asset.get('browser_download_url',''))
-    expected='/'+REPOSITORY+'/releases/download/'+release['tag_name']+'/'+ASSET
-    if (parsed.scheme!='https' or parsed.netloc!='github.com' or parsed.path!=expected
-            or parsed.query or parsed.fragment):
-        raise ValueError('Invalid research package download URL')
-    return meta
+    return _package_metadata(release,kind='research',purpose=PURPOSE,stream_id='kr-reference-evidence-v1',
+                             asset_name=ASSET,max_asset_bytes=MAX_ASSET_BYTES,repository=REPOSITORY,tag=package_tag)
 
 
 def list_packages(*,after_sequence=0,expected_cursor_hash=None,max_pages=MAX_PAGES,token=None):
@@ -142,47 +89,8 @@ def list_packages(*,after_sequence=0,expected_cursor_hash=None,max_pages=MAX_PAG
 
 
 def _list_packages(*,after_sequence,expected_cursor_hash,max_pages,token):
-    if type(after_sequence) is not int or after_sequence<0 or not 1<=max_pages<=MAX_PAGES:
-        raise ValueError('Invalid research package discovery bounds')
-    if after_sequence and (not isinstance(expected_cursor_hash,str) or not _HEX.fullmatch(expected_cursor_hash)):
-        raise ValueError('Applied research cursor hash is required')
-    found={};seen_sequences={};reached_cursor=False;matched_cursor=False;latest_remote=0;listed=False
-    for page in range(1,max_pages+1):
-        rows=_api('GET',f'/releases?per_page=100&page={page}',token=token)
-        if not isinstance(rows,list) or len(rows)>100:raise ValueError('Invalid research package listing')
-        listed=listed or bool(rows)
-        for release in rows:
-            if not isinstance(release,dict):raise ValueError('Invalid research package listing')
-            if not str(release.get('tag_name','')).startswith('delta-research-'):continue
-            # Incomplete uploads are not committed log entries.
-            if release.get('draft') or release.get('prerelease'):continue
-            meta=package_metadata(release);sequence=meta['sequence'];digest=meta['package_sha256']
-            latest_remote=max(latest_remote,sequence)
-            if sequence in seen_sequences and seen_sequences[sequence]!=digest:
-                raise ValueError('Conflicting research packages at one sequence')
-            seen_sequences[sequence]=digest
-            if sequence<=after_sequence:
-                reached_cursor=True
-                if sequence==after_sequence:
-                    if digest!=expected_cursor_hash:raise ValueError('Remote research cursor conflicts with locally applied content')
-                    matched_cursor=True
-            else:found[sequence]=release
-        if len(rows)<100 or reached_cursor:break
-    else:
-        raise ValueError('Research package discovery bound reached; earlier pages required')
-    if after_sequence and latest_remote<after_sequence:
-        raise _IncompleteDiscovery('Remote research package rollback detected',empty_catalog=not listed)
-    if after_sequence and not matched_cursor:raise _IncompleteDiscovery('Applied research cursor is missing from the remote log')
-    ordered=[found[k] for k in sorted(found)]
-    expected=after_sequence+1
-    previous=None
-    for release in ordered:
-        meta=package_metadata(release)
-        if meta['sequence']!=expected:raise _IncompleteDiscovery('Research package sequence gap')
-        if previous and meta['previous_package_sha256']!=previous:
-            raise ValueError('Research package predecessor mismatch')
-        previous=meta['package_sha256'];expected+=1
-    return ordered
+    return _list_catalog(kind='research',api=_api,metadata=package_metadata,after_sequence=after_sequence,
+                         expected_cursor_hash=expected_cursor_hash,max_pages=max_pages,max_pages_limit=MAX_PAGES,token=token)
 
 
 def newest_package(*,token=None):
@@ -190,22 +98,7 @@ def newest_package(*,token=None):
 
 
 def _newest_package(*,token):
-    # A producer needs only the latest authenticated state, not the complete log.
-    for page in range(1,MAX_PAGES+1):
-        rows=_api('GET',f'/releases?per_page=100&page={page}',token=token)
-        if not isinstance(rows,list) or len(rows)>100:raise ValueError('Invalid research package listing')
-        found=[]
-        for release in rows:
-            if not isinstance(release,dict):raise ValueError('Invalid research package listing')
-            if str(release.get('tag_name','')).startswith('delta-research-') and not release.get('draft') and not release.get('prerelease'):
-                found.append((package_metadata(release)['sequence'],release))
-        if found:
-            top=max(n for n,_ in found);matches=[r for n,r in found if n==top]
-            if len({package_metadata(r)['package_sha256'] for r in matches})!=1:
-                raise ValueError('Conflicting latest research package')
-            return matches[0]
-        if len(rows)<100:return None
-    raise ValueError('Latest research package discovery bound reached; refusing a new bootstrap')
+    return _newest_catalog(kind='research',api=_api,metadata=package_metadata,max_pages=MAX_PAGES,token=token)
 
 
 def _canonical_head(head):
@@ -282,54 +175,17 @@ def _canonical_packages(head,*,after_sequence,expected_cursor_hash,token):
 
 
 def download_package(release,directory,*,asset_api=False):
-    meta=package_metadata(release);asset=release['assets'][0]
-    directory=Path(directory);directory.mkdir(parents=True,exist_ok=True)
-    target=directory/ASSET
-    url,options,allowed_hosts=asset_download_request(asset,asset_api=asset_api)
-    for attempt in range(3):
-        digest=hashlib.sha256();total=0
-        try:
-            with requests.get(url,stream=True,
-                    timeout=(20,120),allow_redirects=True,**options) as response:
-                if response.status_code != 200:
-                    raise PackageDownloadHTTPError(response.status_code)
-                final=urlsplit(response.url)
-                if final.scheme!='https' or final.hostname not in allowed_hosts:
-                    raise ValueError('Invalid research package redirect')
-                with target.open('wb') as out:
-                    for block in response.iter_content(1024*1024):
-                        total+=len(block)
-                        if total>asset['size']:raise ValueError('Research package exceeds declared size')
-                        out.write(block);digest.update(block)
-            if total!=asset['size']:raise ValueError('Incomplete research package download')
-            if digest.hexdigest()!=meta['ciphertext_sha256']:raise ValueError('Research package ciphertext hash mismatch')
-            return target
-        except requests.exceptions.SSLError:
-            raise RuntimeError('Research package TLS verification failed') from None
-        except PackageDownloadHTTPError as error:
-            if attempt < 2 and 'api.github.com' in allowed_hosts and error.status_code in (403, 429):
-                url,options,allowed_hosts=asset_download_request(asset,asset_api=False)
-                continue
-            if attempt==2 or error.status_code not in TRANSIENT_DOWNLOAD_HTTP_STATUSES:
-                raise
-            if 'api.github.com' in allowed_hosts and attempt==1:
-                url,options,allowed_hosts=asset_download_request(asset,asset_api=False)
-            time.sleep(attempt+1)
-        except (requests.Timeout,requests.ConnectionError,requests.exceptions.ChunkedEncodingError):
-            if attempt==2:raise requests.ConnectionError('Research package download exhausted retries') from None
-            time.sleep(attempt+1)
-    raise RuntimeError('Research package download failed')
+    return _download_package(release,directory,kind='research',metadata=package_metadata,asset_name=ASSET,asset_api=asset_api)
 
 
 def load_package(release,work_root,*,key=None,asset_api=False):
-    from .research_delta_codec import open_package,package_digest
+    from .research_delta_codec import open_package_with_identity
     meta=package_metadata(release)
     Path(work_root).mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='research-read-',dir=work_root) as temporary:
-        payload=open_package(download_package(release,temporary,asset_api=asset_api),
+        payload,identity=open_package_with_identity(download_package(release,temporary,asset_api=asset_api),
             key=key or os.environ.get('PRICE_DATA_KEY'))
-    if (package_digest(payload)!=meta['package_sha256'] or
-            any(payload.get(k)!=meta.get(k) for k in ('sequence','stream_id','previous_package_sha256'))):
+    if any(identity.get(k)!=meta.get(k) for k in ('package_sha256','sequence','stream_id','previous_package_sha256')):
         raise ValueError('Authenticated research package metadata mismatch')
     return payload
 
@@ -377,11 +233,10 @@ def _prepared_ciphertext(path,release):
 
 
 def _read_prepared(path,release,key):
-    from .research_delta_codec import open_package,package_digest
+    from .research_delta_codec import open_package_with_identity
     meta=_prepared_ciphertext(path,release)
-    value=open_package(path,key=key or os.environ.get('PRICE_DATA_KEY'))
-    if (package_digest(value)!=meta['package_sha256'] or
-            any(value.get(k)!=meta.get(k) for k in ('sequence','stream_id','previous_package_sha256'))):
+    value,identity=open_package_with_identity(path,key=key or os.environ.get('PRICE_DATA_KEY'))
+    if any(identity.get(k)!=meta.get(k) for k in ('package_sha256','sequence','stream_id','previous_package_sha256')):
         raise ValueError('Authenticated prepared research package mismatch')
     return value
 
@@ -463,8 +318,8 @@ def _finalize_release(release, uploaded, body, *, token):
 
 
 def publish_package(payload,*,key=None,token=None,work_root=None,expected_head=UNSET):
-    from .research_delta_codec import validate_payload,package_digest,seal_package
-    validate_payload(payload);digest=package_digest(payload)
+    from .research_delta_codec import package_digest,seal_package
+    digest=package_digest(payload)
     if expected_head is not UNSET:
         parent=_canonical_head(expected_head)
         if (payload['sequence']!=(parent['sequence']+1 if parent else 1) or
@@ -574,6 +429,10 @@ def pull_latest(root,*,key=None,max_packages=1,max_bytes=None,token=None,progres
                 if result.get('failure_reason')=='REMOTE_TRANSPORT_UNAVAILABLE':
                     raise requests.ConnectionError('Research transport interrupted; previous cursor retained')
                 if result.get('failure_type')=='TimeoutError':
+                    if result.get('failure_reason')=='CANONICAL_READER_BUSY':
+                        raise TimeoutError('Canonical publication reader drain timed out')
+                    if result.get('failure_reason')=='LOCAL_WRITER_BUSY':
+                        raise TimeoutError('Managed dataset lock timed out')
                     raise TimeoutError('Research apply timed out; previous cursor retained')
                 if result.get('failure_type')=='PermissionError':
                     raise PermissionError('Research apply temporarily blocked; previous cursor retained')

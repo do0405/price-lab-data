@@ -40,30 +40,178 @@ class _IncompleteDiscovery(ValueError):
         self.empty_catalog=empty_catalog
 
 
-def _confirmed_discovery(discover,*,confirm_empty=False):
+def _confirm_catalog(discover, *, kind, attempts, confirm_empty=False):
     # A successful HTTP response can be a transient incomplete listing. Each
     # confirmation starts over; never assemble a log from different snapshots.
     all_empty=True;last_incomplete=None
-    for attempt in range(_DISCOVERY_ATTEMPTS):
+    for attempt in range(attempts):
         try:result=discover()
         except _IncompleteDiscovery as exc:
             all_empty=all_empty and exc.empty_catalog
             if not exc.empty_catalog:last_incomplete=exc
-            if attempt==_DISCOVERY_ATTEMPTS-1:
-                message='Daily package catalog unavailable after repeated empty listings' if all_empty else str(last_incomplete or exc)
+            if attempt==attempts-1:
+                message=f'{kind.capitalize()} package catalog unavailable after repeated empty listings' if all_empty else str(last_incomplete or exc)
                 raise ValueError(message) from None
         else:
             if result:return result
             # Empty follow-up responses cannot erase an already observed gap.
             if last_incomplete is not None:
-                if attempt==_DISCOVERY_ATTEMPTS-1:raise ValueError(str(last_incomplete)) from None
-            elif not confirm_empty or attempt==_DISCOVERY_ATTEMPTS-1:return result
+                if attempt==attempts-1:raise ValueError(str(last_incomplete)) from None
+            elif not confirm_empty or attempt==attempts-1:return result
+
+
+def _package_tag(sequence, digest, *, kind):
+    if type(sequence) is not int or sequence<1 or not isinstance(digest,str) or not _HEX.fullmatch(digest):
+        raise ValueError(f'Invalid {kind} package identity')
+    return f'delta-{kind}-{sequence:012d}-{digest}'
+
+
+def _package_metadata(release, *, kind, purpose, stream_id, asset_name, max_asset_bytes, repository, tag):
+    if not isinstance(release,dict) or release.get('draft') or release.get('prerelease'):
+        raise ValueError(f'Only published {kind} packages are accepted')
+    body=release.get('body')
+    if not isinstance(body,str) or len(body.encode('utf-8'))>16000:
+        raise ValueError(f'Invalid {kind} package description')
+    try:meta=json.loads(body)
+    except (ValueError,TypeError):raise ValueError(f'Invalid {kind} package description') from None
+    if (not isinstance(meta,dict) or meta.get('purpose')!=purpose or
+            meta.get('schema_version')!=1 or meta.get('ready') is not True or
+            meta.get('stream_id')!=stream_id):
+        raise ValueError(f'Invalid {kind} package purpose')
+    sequence=meta.get('sequence');digest=meta.get('package_sha256')
+    if release.get('tag_name')!=tag(sequence,digest):
+        raise ValueError(f'{kind.capitalize()} package tag does not match content identity')
+    previous=meta.get('previous_package_sha256')
+    if ((sequence==1 and previous is not None) or
+            (sequence>1 and (not isinstance(previous,str) or not _HEX.fullmatch(previous)))):
+        raise ValueError(f'Invalid {kind} package predecessor')
+    cipher=meta.get('ciphertext_sha256')
+    if not isinstance(cipher,str) or not _HEX.fullmatch(cipher):
+        raise ValueError(f'Invalid {kind} package ciphertext hash')
+    assets=release.get('assets')
+    if not isinstance(assets,list) or len(assets)!=1 or not isinstance(assets[0],dict):
+        raise ValueError(f'{kind.capitalize()} package must contain one encrypted payload')
+    asset=assets[0]
+    if (asset.get('name')!=asset_name or type(asset.get('id')) is not int or asset['id']<1
+            or type(asset.get('size')) is not int or not 0<asset['size']<=max_asset_bytes):
+        raise ValueError(f'Invalid {kind} package asset')
+    parsed=urlsplit(asset.get('browser_download_url',''))
+    expected='/'+repository+'/releases/download/'+release['tag_name']+'/'+asset_name
+    if (parsed.scheme!='https' or parsed.netloc!='github.com' or parsed.path!=expected
+            or parsed.query or parsed.fragment):
+        raise ValueError(f'Invalid {kind} package download URL')
+    return meta
+
+
+def _list_catalog(*, kind, api, metadata, after_sequence, expected_cursor_hash, max_pages, max_pages_limit, token):
+    if type(after_sequence) is not int or after_sequence<0 or not 1<=max_pages<=max_pages_limit:
+        raise ValueError(f'Invalid {kind} package discovery bounds')
+    if after_sequence and (not isinstance(expected_cursor_hash,str) or not _HEX.fullmatch(expected_cursor_hash)):
+        raise ValueError(f'Applied {kind} cursor hash is required')
+    found={};seen_sequences={};reached_cursor=False;matched_cursor=False;latest_remote=0;listed=False
+    for page in range(1,max_pages+1):
+        rows=api('GET',f'/releases?per_page=100&page={page}',token=token)
+        if not isinstance(rows,list) or len(rows)>100:raise ValueError(f'Invalid {kind} package listing')
+        listed=listed or bool(rows)
+        for release in rows:
+            if not isinstance(release,dict):raise ValueError(f'Invalid {kind} package listing')
+            if not str(release.get('tag_name','')).startswith(f'delta-{kind}-'):continue
+            # Incomplete uploads are not committed log entries.
+            if release.get('draft') or release.get('prerelease'):continue
+            meta=metadata(release);sequence=meta['sequence'];digest=meta['package_sha256']
+            latest_remote=max(latest_remote,sequence)
+            if sequence in seen_sequences and seen_sequences[sequence]!=digest:
+                raise ValueError(f'Conflicting {kind} packages at one sequence')
+            seen_sequences[sequence]=digest
+            if sequence<=after_sequence:
+                reached_cursor=True
+                if sequence==after_sequence:
+                    if digest!=expected_cursor_hash:raise ValueError(f'Remote {kind} cursor conflicts with locally applied content')
+                    matched_cursor=True
+            else:found[sequence]=(release,meta)
+        if len(rows)<100 or reached_cursor:break
+    else:
+        raise ValueError(f'{kind.capitalize()} package discovery bound reached; earlier pages required')
+    if after_sequence and latest_remote<after_sequence:
+        raise _IncompleteDiscovery(f'Remote {kind} package rollback detected',empty_catalog=not listed)
+    if after_sequence and not matched_cursor:raise _IncompleteDiscovery(f'Applied {kind} cursor is missing from the remote log')
+    ordered=[found[k] for k in sorted(found)]
+    expected=after_sequence+1
+    previous=None
+    for release,meta in ordered:
+        if meta['sequence']!=expected:raise _IncompleteDiscovery(f'{kind.capitalize()} package sequence gap')
+        if previous and meta['previous_package_sha256']!=previous:
+            raise ValueError(f'{kind.capitalize()} package predecessor mismatch')
+        previous=meta['package_sha256'];expected+=1
+    return [release for release,_ in ordered]
+
+
+def _newest_catalog(*, kind, api, metadata, max_pages, token):
+    # A producer needs only the latest authenticated state, not the complete log.
+    for page in range(1,max_pages+1):
+        rows=api('GET',f'/releases?per_page=100&page={page}',token=token)
+        if not isinstance(rows,list) or len(rows)>100:raise ValueError(f'Invalid {kind} package listing')
+        found=[]
+        for release in rows:
+            if not isinstance(release,dict):raise ValueError(f'Invalid {kind} package listing')
+            if str(release.get('tag_name','')).startswith(f'delta-{kind}-') and not release.get('draft') and not release.get('prerelease'):
+                meta=metadata(release)
+                found.append((meta['sequence'],meta['package_sha256'],release))
+        if found:
+            top=max(n for n,_,_ in found);matches=[(digest,release) for n,digest,release in found if n==top]
+            if len({digest for digest,_ in matches})!=1:
+                raise ValueError(f'Conflicting latest {kind} package')
+            return matches[0][1]
+        if len(rows)<100:return None
+    raise ValueError(f'Latest {kind} package discovery bound reached; refusing a new bootstrap')
+
+
+def _download_package(release, directory, *, kind, metadata, asset_name, asset_api=False):
+    meta=metadata(release);asset=release['assets'][0]
+    directory=Path(directory);directory.mkdir(parents=True,exist_ok=True)
+    target=directory/asset_name
+    url,options,allowed_hosts=asset_download_request(asset,asset_api=asset_api)
+    for attempt in range(3):
+        digest=hashlib.sha256();total=0
+        try:
+            with requests.get(url,stream=True,
+                    timeout=(20,120),allow_redirects=True,**options) as response:
+                if response.status_code != 200:
+                    raise PackageDownloadHTTPError(response.status_code)
+                final=urlsplit(response.url)
+                if final.scheme!='https' or final.hostname not in allowed_hosts:
+                    raise ValueError(f'Invalid {kind} package redirect')
+                with target.open('wb') as out:
+                    for block in response.iter_content(1024*1024):
+                        total+=len(block)
+                        if total>asset['size']:raise ValueError(f'{kind.capitalize()} package exceeds declared size')
+                        out.write(block);digest.update(block)
+            if total!=asset['size']:raise ValueError(f'Incomplete {kind} package download')
+            if digest.hexdigest()!=meta['ciphertext_sha256']:raise ValueError(f'{kind.capitalize()} package ciphertext hash mismatch')
+            return target
+        except requests.exceptions.SSLError:
+            raise RuntimeError(f'{kind.capitalize()} package TLS verification failed') from None
+        except PackageDownloadHTTPError as error:
+            if attempt < 2 and 'api.github.com' in allowed_hosts and error.status_code in (403, 429):
+                url,options,allowed_hosts=asset_download_request(asset,asset_api=False)
+                continue
+            if attempt==2 or error.status_code not in TRANSIENT_DOWNLOAD_HTTP_STATUSES:
+                raise
+            if 'api.github.com' in allowed_hosts and attempt==1:
+                url,options,allowed_hosts=asset_download_request(asset,asset_api=False)
+            time.sleep(attempt+1)
+        except (requests.Timeout,requests.ConnectionError,requests.exceptions.ChunkedEncodingError):
+            if attempt==2:raise requests.ConnectionError(f'{kind.capitalize()} package download exhausted retries') from None
+            time.sleep(attempt+1)
+    raise RuntimeError(f'{kind.capitalize()} package download failed')
+
+
+def _confirmed_discovery(discover,*,confirm_empty=False):
+    return _confirm_catalog(discover,kind='daily',attempts=_DISCOVERY_ATTEMPTS,confirm_empty=confirm_empty)
 
 
 def package_tag(sequence,digest):
-    if type(sequence) is not int or sequence<1 or not isinstance(digest,str) or not _HEX.fullmatch(digest):
-        raise ValueError('Invalid daily package identity')
-    return f'delta-daily-{sequence:012d}-{digest}'
+    return _package_tag(sequence,digest,kind='daily')
 
 
 def _api(method,path,*,token=None,payload=None,stream=None,revalidate=False,include_date=False):
@@ -89,40 +237,8 @@ def _api(method,path,*,token=None,payload=None,stream=None,revalidate=False,incl
 
 
 def package_metadata(release):
-    if not isinstance(release,dict) or release.get('draft') or release.get('prerelease'):
-        raise ValueError('Only published daily packages are accepted')
-    body=release.get('body')
-    if not isinstance(body,str) or len(body.encode('utf-8'))>16000:
-        raise ValueError('Invalid daily package description')
-    try:meta=json.loads(body)
-    except (ValueError,TypeError):raise ValueError('Invalid daily package description') from None
-    if (not isinstance(meta,dict) or meta.get('purpose')!=PURPOSE or
-            meta.get('schema_version')!=1 or meta.get('ready') is not True or
-            meta.get('stream_id')!='price-daily-v1'):
-        raise ValueError('Invalid daily package purpose')
-    sequence=meta.get('sequence');digest=meta.get('package_sha256')
-    if release.get('tag_name')!=package_tag(sequence,digest):
-        raise ValueError('Daily package tag does not match content identity')
-    previous=meta.get('previous_package_sha256')
-    if ((sequence==1 and previous is not None) or
-            (sequence>1 and (not isinstance(previous,str) or not _HEX.fullmatch(previous)))):
-        raise ValueError('Invalid daily package predecessor')
-    cipher=meta.get('ciphertext_sha256')
-    if not isinstance(cipher,str) or not _HEX.fullmatch(cipher):
-        raise ValueError('Invalid daily package ciphertext hash')
-    assets=release.get('assets')
-    if not isinstance(assets,list) or len(assets)!=1 or not isinstance(assets[0],dict):
-        raise ValueError('Daily package must contain one encrypted payload')
-    asset=assets[0]
-    if (asset.get('name')!=ASSET or type(asset.get('id')) is not int or asset['id']<1
-            or type(asset.get('size')) is not int or not 0<asset['size']<=MAX_ASSET_BYTES):
-        raise ValueError('Invalid daily package asset')
-    parsed=urlsplit(asset.get('browser_download_url',''))
-    expected='/'+REPOSITORY+'/releases/download/'+release['tag_name']+'/'+ASSET
-    if (parsed.scheme!='https' or parsed.netloc!='github.com' or parsed.path!=expected
-            or parsed.query or parsed.fragment):
-        raise ValueError('Invalid daily package download URL')
-    return meta
+    return _package_metadata(release,kind='daily',purpose=PURPOSE,stream_id='price-daily-v1',
+                             asset_name=ASSET,max_asset_bytes=MAX_ASSET_BYTES,repository=REPOSITORY,tag=package_tag)
 
 
 def list_packages(*,after_sequence=0,expected_cursor_hash=None,max_pages=MAX_PAGES,token=None):
@@ -132,47 +248,8 @@ def list_packages(*,after_sequence=0,expected_cursor_hash=None,max_pages=MAX_PAG
 
 
 def _list_packages(*,after_sequence,expected_cursor_hash,max_pages,token):
-    if type(after_sequence) is not int or after_sequence<0 or not 1<=max_pages<=MAX_PAGES:
-        raise ValueError('Invalid daily package discovery bounds')
-    if after_sequence and (not isinstance(expected_cursor_hash,str) or not _HEX.fullmatch(expected_cursor_hash)):
-        raise ValueError('Applied daily cursor hash is required')
-    found={};seen_sequences={};reached_cursor=False;matched_cursor=False;latest_remote=0;listed=False
-    for page in range(1,max_pages+1):
-        rows=_api('GET',f'/releases?per_page=100&page={page}',token=token)
-        if not isinstance(rows,list) or len(rows)>100:raise ValueError('Invalid daily package listing')
-        listed=listed or bool(rows)
-        for release in rows:
-            if not isinstance(release,dict):raise ValueError('Invalid daily package listing')
-            if not str(release.get('tag_name','')).startswith('delta-daily-'):continue
-            # Incomplete uploads are not committed log entries.
-            if release.get('draft') or release.get('prerelease'):continue
-            meta=package_metadata(release);sequence=meta['sequence'];digest=meta['package_sha256']
-            latest_remote=max(latest_remote,sequence)
-            if sequence in seen_sequences and seen_sequences[sequence]!=digest:
-                raise ValueError('Conflicting daily packages at one sequence')
-            seen_sequences[sequence]=digest
-            if sequence<=after_sequence:
-                reached_cursor=True
-                if sequence==after_sequence:
-                    if digest!=expected_cursor_hash:raise ValueError('Remote daily cursor conflicts with locally applied content')
-                    matched_cursor=True
-            else:found[sequence]=release
-        if len(rows)<100 or reached_cursor:break
-    else:
-        raise ValueError('Daily package discovery bound reached; earlier pages required')
-    if after_sequence and latest_remote<after_sequence:
-        raise _IncompleteDiscovery('Remote daily package rollback detected',empty_catalog=not listed)
-    if after_sequence and not matched_cursor:raise _IncompleteDiscovery('Applied daily cursor is missing from the remote log')
-    ordered=[found[k] for k in sorted(found)]
-    expected=after_sequence+1
-    previous=None
-    for release in ordered:
-        meta=package_metadata(release)
-        if meta['sequence']!=expected:raise _IncompleteDiscovery('Daily package sequence gap')
-        if previous and meta['previous_package_sha256']!=previous:
-            raise ValueError('Daily package predecessor mismatch')
-        previous=meta['package_sha256'];expected+=1
-    return ordered
+    return _list_catalog(kind='daily',api=_api,metadata=package_metadata,after_sequence=after_sequence,
+                         expected_cursor_hash=expected_cursor_hash,max_pages=max_pages,max_pages_limit=MAX_PAGES,token=token)
 
 
 def newest_package(*,token=None):
@@ -180,22 +257,7 @@ def newest_package(*,token=None):
 
 
 def _newest_package(*,token):
-    # A producer needs only the latest authenticated state, not the complete log.
-    for page in range(1,MAX_PAGES+1):
-        rows=_api('GET',f'/releases?per_page=100&page={page}',token=token)
-        if not isinstance(rows,list) or len(rows)>100:raise ValueError('Invalid daily package listing')
-        found=[]
-        for release in rows:
-            if not isinstance(release,dict):raise ValueError('Invalid daily package listing')
-            if str(release.get('tag_name','')).startswith('delta-daily-') and not release.get('draft') and not release.get('prerelease'):
-                found.append((package_metadata(release)['sequence'],release))
-        if found:
-            top=max(n for n,_ in found);matches=[r for n,r in found if n==top]
-            if len({package_metadata(r)['package_sha256'] for r in matches})!=1:
-                raise ValueError('Conflicting latest daily package')
-            return matches[0]
-        if len(rows)<100:return None
-    raise ValueError('Latest daily package discovery bound reached; refusing a new bootstrap')
+    return _newest_catalog(kind='daily',api=_api,metadata=package_metadata,max_pages=MAX_PAGES,token=token)
 
 
 def asset_download_request(asset, *, asset_api):
@@ -208,43 +270,7 @@ def asset_download_request(asset, *, asset_api):
 
 
 def download_package(release,directory,*,asset_api=False):
-    meta=package_metadata(release);asset=release['assets'][0]
-    directory=Path(directory);directory.mkdir(parents=True,exist_ok=True)
-    target=directory/ASSET
-    url,options,allowed_hosts=asset_download_request(asset,asset_api=asset_api)
-    for attempt in range(3):
-        digest=hashlib.sha256();total=0
-        try:
-            with requests.get(url,stream=True,
-                    timeout=(20,120),allow_redirects=True,**options) as response:
-                if response.status_code != 200:
-                    raise PackageDownloadHTTPError(response.status_code)
-                final=urlsplit(response.url)
-                if final.scheme!='https' or final.hostname not in allowed_hosts:
-                    raise ValueError('Invalid daily package redirect')
-                with target.open('wb') as out:
-                    for block in response.iter_content(1024*1024):
-                        total+=len(block)
-                        if total>asset['size']:raise ValueError('Daily package exceeds declared size')
-                        out.write(block);digest.update(block)
-            if total!=asset['size']:raise ValueError('Incomplete daily package download')
-            if digest.hexdigest()!=meta['ciphertext_sha256']:raise ValueError('Daily package ciphertext hash mismatch')
-            return target
-        except requests.exceptions.SSLError:
-            raise RuntimeError('Daily package TLS verification failed') from None
-        except PackageDownloadHTTPError as error:
-            if attempt < 2 and 'api.github.com' in allowed_hosts and error.status_code in (403, 429):
-                url,options,allowed_hosts=asset_download_request(asset,asset_api=False)
-                continue
-            if attempt==2 or error.status_code not in TRANSIENT_DOWNLOAD_HTTP_STATUSES:
-                raise
-            if 'api.github.com' in allowed_hosts and attempt==1:
-                url,options,allowed_hosts=asset_download_request(asset,asset_api=False)
-            time.sleep(attempt+1)
-        except (requests.Timeout,requests.ConnectionError,requests.exceptions.ChunkedEncodingError):
-            if attempt==2:raise requests.ConnectionError('Daily package download exhausted retries') from None
-            time.sleep(attempt+1)
-    raise RuntimeError('Daily package download failed')
+    return _download_package(release,directory,kind='daily',metadata=package_metadata,asset_name=ASSET,asset_api=asset_api)
 
 
 def load_package(release,work_root,*,key=None,asset_api=False):
@@ -254,18 +280,17 @@ def load_package(release,work_root,*,key=None,asset_api=False):
 
 
 def _open_download(release,path,*,key):
-    from .daily_delta_codec import open_package,package_digest
+    from .daily_delta_codec import open_package_with_identity
     meta=package_metadata(release)
-    payload=open_package(path,key=key or os.environ.get('PRICE_DATA_KEY'))
-    if (package_digest(payload)!=meta['package_sha256'] or
-            any(payload.get(k)!=meta.get(k) for k in ('sequence','stream_id','previous_package_sha256'))):
+    payload,identity=open_package_with_identity(path,key=key or os.environ.get('PRICE_DATA_KEY'))
+    if any(identity.get(k)!=meta.get(k) for k in ('package_sha256','sequence','stream_id','previous_package_sha256')):
         raise ValueError('Authenticated daily package metadata mismatch')
     return payload
 
 
 def publish_package(payload,*,key=None,token=None,work_root=None):
-    from .daily_delta_codec import validate_payload,package_digest,seal_package
-    validate_payload(payload);digest=package_digest(payload)
+    from .daily_delta_codec import package_digest,seal_package
+    digest=package_digest(payload)
     tag=package_tag(payload['sequence'],digest)
     try:old=_api('GET','/releases/tags/'+tag,token=token)
     except RuntimeError as exc:
@@ -316,6 +341,47 @@ def publish_package(payload,*,key=None,token=None,work_root=None):
         'sequence':payload['sequence'],'package_sha256':digest,'ciphertext_bytes':uploaded['size']}
 
 
+def _retained_downloads(home, releases):
+    """Reuse interrupted downloads only after matching the current release catalog.
+
+    The caller still authenticates and checks plaintext identity and the receipt
+    chain. Never consume or delete a previous receiver's workspace.
+    """
+    sizes = {}
+    for release in releases:
+        meta = package_metadata(release)
+        sizes.setdefault(release['assets'][0]['size'], set()).add(meta['ciphertext_sha256'])
+    found = {}
+    def linked(p):
+        return p.is_symlink() or p.is_junction()
+    if linked(home):
+        return found
+    try:
+        for folder in home.glob('daily-suffix-*'):
+            if linked(folder) or not folder.is_dir():
+                continue
+            for part in folder.iterdir():
+                if not part.name.isdecimal() or linked(part) or not part.is_dir():
+                    continue
+                path = part / ASSET
+                try:
+                    if linked(path) or not path.is_file():
+                        continue
+                    size = path.stat().st_size
+                    if not sizes.get(size):
+                        continue
+                    with path.open('rb') as stream:
+                        digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+                    if digest in sizes[size]:
+                        found[digest] = path
+                        sizes[size].remove(digest)
+                except OSError:
+                    continue
+    except OSError:
+        pass  # A previous download may be inaccessible. Use the normal receiver.
+    return found
+
+
 def pull_latest(root,*,key=None,token=None,progress=None):
     """Local only: apply authenticated packages to the latest local DB parent."""
     import duckdb
@@ -348,10 +414,12 @@ def pull_latest(root,*,key=None,token=None,progress=None):
             if progress:progress('DOWNLOADING')
             download_root=root/'daily-download'
             download_root.mkdir(parents=True,exist_ok=True)
+            retained = _retained_downloads(download_root, releases)
             with tempfile.TemporaryDirectory(prefix='daily-suffix-',dir=download_root) as temporary:
                 # Finish network and ciphertext checks before opening the writer.
                 # Decode lazily so a backlog does not retain every payload in RAM.
-                paths=[download_package(release,Path(temporary)/str(index),asset_api=True)
+                paths=[retained.get(package_metadata(release)['ciphertext_sha256'])
+                       or download_package(release,Path(temporary)/str(index),asset_api=True)
                        for index,release in enumerate(releases)]
                 payloads=(_open_download(release,path,key=key) for release,path in zip(releases,paths))
                 first=next(payloads)

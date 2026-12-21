@@ -12,6 +12,53 @@ from test_market_reference_sources import fund_body,payload,jpm_body
 NOW=datetime(2026,11,24,tzinfo=timezone.utc)
 
 
+def test_reference_download_authenticates_once_and_cached_reads_still_verify(tmp_path,monkeypatch):
+    from price_lab.research_delta_codec import seal_package
+
+    original=payload();key=b'x'*32
+    packet=tmp_path/'original.pldelta'
+    encoded=seal_package(original,packet,key)
+    head={'sequence':original['sequence'],'package_sha256':encoded['package_sha256']}
+    raw=packet.read_bytes();downloads=[];opens=[]
+
+    class Response:
+        status_code=200
+        def __enter__(self):return self
+        def __exit__(self,*args):pass
+        def iter_content(self,size):yield raw
+
+    monkeypatch.setattr(p,'_api',lambda *args,**kwargs:{'tag_name':p.tag(head),'draft':False,
+        'assets':[{'name':p.ASSET,'id':1,'size':len(raw)}]})
+    monkeypatch.setattr(p.requests,'get',lambda *args,**kwargs:downloads.append(1) or Response())
+    original_open=p.open_package_with_identity
+
+    def traced(path,key):
+        opens.append(path)
+        return original_open(path,key)
+
+    monkeypatch.setattr(p,'open_package_with_identity',traced)
+    directory=tmp_path/'received'
+    assert p.load(head,directory,key=key)==original
+    assert len(downloads)==len(opens)==1 and opens[0].suffix=='.working'
+    assert p.load(head,directory,key=key)==original
+    assert len(downloads)==1 and len(opens)==2
+    cached=directory/(p.tag(head)+'.pldelta')
+    cached.write_bytes(raw[:-1]+bytes([raw[-1]^1]))
+    with pytest.raises(ValueError,match='authentication'):
+        p.load(head,directory,key=key)
+
+    def changed(path,key):
+        value=original_open(path,key)
+        path.write_bytes(path.read_bytes()+b'changed')
+        return value
+
+    monkeypatch.setattr(p,'open_package_with_identity',changed)
+    another=tmp_path/'changed'
+    with pytest.raises(ValueError,match='changed'):
+        p.load(head,another,key=key)
+    assert not (another/(p.tag(head)+'.pldelta')).exists()
+
+
 def test_krx_membership_backfill_targets_missing_month_ends_with_bounded_pending():
     state=p.initial_state('2026-11-23');b=bootstrap()
     b['kr_sessions']=['2026-08-28','2026-08-31','2026-09-30','2026-10-30','2026-11-20','2026-11-23']
