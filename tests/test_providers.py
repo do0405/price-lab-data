@@ -103,7 +103,7 @@ def test_alpaca_trade_gap_retains_paging_and_uses_ny_session_boundaries():
 
 def test_daily_us_provider_reconciles_historical_empty_and_active_trade_gap():
     p=module();active=[dict(id=s,symbol=s,name=s,exchange='NASDAQ',status='active',tradable=True)
-        for s in ('A','B','QQQ','SPY')]
+        for s in ('A','B','C','QQQ','SPY')]
     bar=dict(t='2026-12-14T05:00:00Z',o=10,h=12,l=9,c=11,v=100,vw=10.5)
     values={s:[bar] for s in ('A','QQQ','SPY')}
     session=Session([Response(active),Response(dict(bars=values)),Response(dict(corporate_actions={})),
@@ -113,10 +113,23 @@ def test_daily_us_provider_reconciles_historical_empty_and_active_trade_gap():
     batch=p.Providers(alpaca=alpaca,krx=object(),kis=object()).fetch_market_part('us',[pd.Timestamp('2026-12-14')],seed)
     coverage=batch.provenance['price_pair_coverage']
     assert coverage['status']=='COMPLETE' and coverage['requested_scope_status']=='INCOMPLETE'
-    assert (coverage['active_empty_symbols'],coverage['historical_empty_symbols'],coverage['no_sip_trade_keys'])==(1,1,1)
-    assert session.calls[-1][2]['params']['symbols']=='B'
+    assert (coverage['active_empty_symbols'],coverage['historical_empty_symbols'],coverage['no_sip_trade_keys'])==(2,1,2)
+    assert session.calls[-1][2]['params']['symbols']=='B,C'
     assert set(batch.bars.symbol)=={'A','QQQ','SPY'}
-    assert set(batch.provenance['alpaca_query']['symbols'])=={'A','B','OLD','QQQ','SPY'}
+    assert set(batch.provenance['alpaca_query']['symbols'])=={'A','B','C','OLD','QQQ','SPY'}
+
+
+def test_alpaca_trade_gap_defers_unfinished_ny_date_without_request(monkeypatch):
+    from datetime import datetime
+    p=module();session=Session([])
+    class Clock(datetime):
+        @classmethod
+        def now(cls,tz=None):return pd.Timestamp('2026-12-22T04:20:00Z').to_pydatetime()
+    monkeypatch.setattr(p,'datetime',Clock)
+    provider=p.AlpacaProvider('fake','fake',client=p.HttpClient(session,min_interval=0))
+    proof=provider.fetch_daily_trade_gap(['A','B'],['2026-12-21'],asof='2026-12-22',feed='sip')
+    assert proof['deferred_reason']=='SIP_DAY_NOT_FINAL' and not proof['complete']
+    assert proof['pages']==[] and session.calls==[]
 
 
 def test_alpaca_pins_current_entity_date_and_retains_exact_query(monkeypatch):

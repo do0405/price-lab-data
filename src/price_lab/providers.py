@@ -294,16 +294,21 @@ class AlpacaProvider:
                 start=_day(min(wanted)),end=_day(max(wanted)+pd.Timedelta(days=1))+'T00:00:00Z')
         return frame
 
-    def fetch_daily_trade_gap(self,symbol,sessions,*,asof,feed):
+    def fetch_daily_trade_gap(self,symbols,sessions,*,asof,feed):
         """Retain bounded SIP trade responses for absent daily aggregates."""
+        symbols=[symbols] if isinstance(symbols,str) else list(symbols)
         if feed!='sip' or feed!=self.feed or not sessions or not isinstance(asof,str):
             raise ProviderError('Invalid US daily trade gap scope')
+        if not 1<=len(symbols)<=100 or len(set(symbols))!=len(symbols) or any(not s or ',' in s for s in symbols):
+            raise ProviderError('Invalid US daily trade gap symbols')
         if asof!='-' and pd.Timestamp(asof).date().isoformat()!=asof:
             raise ProviderError('Invalid US daily trade gap asof')
         start=pd.Timestamp(sessions[0]).normalize().tz_localize('America/New_York').tz_convert('UTC')
         end=(pd.Timestamp(sessions[-1]).normalize()+pd.Timedelta(days=1)).tz_localize('America/New_York').tz_convert('UTC')-pd.Timedelta(microseconds=1)
-        query=dict(symbols=symbol,start=start.isoformat(),end=end.isoformat(),feed=feed,
-            asof=asof,limit=100,sort='asc')
+        query=dict(symbols=','.join(symbols),start=start.isoformat(),end=end.isoformat(),feed=feed,
+            asof=asof,limit=1000,sort='asc')
+        if end>pd.Timestamp(datetime.now(timezone.utc))-pd.Timedelta(minutes=15):
+            return dict(query=query,pages=[],complete=False,deferred_reason='SIP_DAY_NOT_FINAL')
         pages=[]
         for page in self._pages('/v2/stocks/trades',query,'trades',include_response=True):
             pages.append(page)
