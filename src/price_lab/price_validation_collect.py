@@ -1,6 +1,15 @@
 """US split companion evidence and bounded KR comparisons; no DB dependency."""
 from datetime import datetime, timezone
 import math
+from zoneinfo import ZoneInfo
+
+
+# Conservative exclusions shared by the SIP tapes for daily aggregates. A
+# condition combination can exclude price or volume; unknown conditions never
+# prove absence. See Alpaca Market Data FAQ, "How are bars aggregated?".
+_DAILY_PRICE_EXCLUSIONS=frozenset(('C','H','I','M','N','Q','R','T','U','V','7'))
+_DAILY_VOLUME_EXCLUSIONS=frozenset(('M','Q','9'))
+_MAX_TRADE_GAP_PROBES=128
 
 
 def _day(value):
@@ -12,6 +21,86 @@ def _number(value):
         return None
     number=float(value)
     return number if math.isfinite(number) and number>=0 else None
+
+
+def _trade_gap_statuses(proof,symbol,days):
+    if (proof.get('complete') is not True or not isinstance(proof.get('pages'),list) or not proof['pages']
+            or proof['pages'][-1].get('next_page_token') not in (None,'')):
+        return {day:'UNCONFIRMED' for day in days}
+    observed={day:[] for day in days}
+    for page in proof['pages']:
+        records=page.get('trades')
+        if not isinstance(records,dict) or set(records)-{symbol}:
+            raise ValueError('Invalid trade gap response')
+        trades=records.get(symbol,[])
+        if not isinstance(trades,list):raise ValueError('Invalid trade gap records')
+        for trade in trades:
+            stamp=datetime.fromisoformat(trade['t'].replace('Z','+00:00'))
+            if stamp.tzinfo is None:raise ValueError('Trade timestamp requires timezone')
+            day=stamp.astimezone(ZoneInfo('America/New_York')).date().isoformat()
+            if day<days[0] or day>days[-1]:raise ValueError('Trade outside gap range')
+            conditions=trade.get('c');price=trade.get('p');volume=trade.get('s')
+            if (not isinstance(conditions,list) or any(not isinstance(c,str) for c in conditions)
+                    or any(type(v) not in (int,float) or not math.isfinite(v) or v<0 for v in (price,volume))):
+                raise ValueError('Invalid trade gap observation')
+            if day in observed:
+                observed[day].append((price>0 and not _DAILY_PRICE_EXCLUSIONS.intersection(conditions),
+                    volume>0 and not _DAILY_VOLUME_EXCLUSIONS.intersection(conditions)))
+    result={}
+    for day,records in observed.items():
+        if not records:result[day]='NO_SIP_TRADES'
+        elif not any(price for price,_ in records) or not any(volume for _,volume in records):
+            result[day]='NO_AGGREGATABLE_OHLCV'
+        else:result[day]='POTENTIAL_BAR_GAP'
+    return result
+
+
+def _audit_active_us_scope(alpaca,batch,query,selected,days,raw_keys,split_keys,coverage):
+    directory=batch.provenance.get('us_active_directory')
+    if not isinstance(directory,dict) or query.get('feed')!='sip' or not query.get('asof'):
+        return
+    active=set(directory['symbols']);requested=set(selected)
+    if not active or not active<=requested:raise ValueError('Invalid active directory scope')
+    labels=sorted(_day(d) for d in days);observed=raw_keys|split_keys
+    active_gaps={(symbol,day) for symbol in active for day in labels if (symbol,day) not in observed}
+    historical_keys=sum(1 for symbol in requested-active for day in labels if (symbol,day) not in observed)
+    empty=requested-{symbol for symbol,day in observed}
+    unresolved=set(active_gaps);confirmed={};proofs=[];attempts=0
+    for symbol in sorted({symbol for symbol,day in active_gaps}):
+        runs=[];run=[]
+        for day in labels:
+            if (symbol,day) in active_gaps:
+                run.append(day)
+            elif run:
+                runs.append(run)
+                run=[]
+        if run:runs.append(run)
+        for run in runs:
+            if attempts>=_MAX_TRADE_GAP_PROBES:break
+            attempts+=1
+            try:
+                proof=alpaca.fetch_daily_trade_gap(symbol,run,asof=query['asof'],feed=query['feed'])
+                if any(proof['query'].get(k)!=value for k,value in
+                       dict(symbols=symbol,asof=query['asof'],feed=query['feed']).items()):
+                    raise ValueError('Trade evidence query differs from bar coverage')
+                statuses=_trade_gap_statuses(proof,symbol,run)
+                proofs.append(dict(symbol=symbol,sessions=run,**proof,day_status=statuses))
+                for day,status in statuses.items():
+                    if status in ('NO_SIP_TRADES','NO_AGGREGATABLE_OHLCV'):
+                        unresolved.discard((symbol,day));confirmed[status]=confirmed.get(status,0)+1
+            except Exception:
+                proofs.append(dict(symbol=symbol,sessions=run,error_code='TRADE_GAP_PROBE_FAILED'))
+    batch.provenance['us_trade_gap_evidence']=proofs
+    incomplete=bool(raw_keys^split_keys or unresolved)
+    coverage.update(requested_scope_status=coverage['status'],status_scope='CURRENT_ACTIVE_DIRECTORY_AND_OBSERVED_PAIRS',
+        status='INCOMPLETE' if incomplete else 'COMPLETE',incomplete=incomplete,
+        active_symbols=len(active),historical_symbols=len(requested-active),
+        active_empty_symbols=len(empty&active),historical_empty_symbols=len(empty-active),
+        active_unobserved_session_keys=len(active_gaps),historical_unobserved_session_keys=historical_keys,
+        no_sip_trade_keys=confirmed.get('NO_SIP_TRADES',0),
+        no_aggregatable_ohlcv_keys=confirmed.get('NO_AGGREGATABLE_OHLCV',0),
+        unresolved_active_session_keys=len(unresolved),trade_gap_probes=attempts,
+        unresolved_active_keys=[dict(symbol=symbol,session_date=day) for symbol,day in sorted(unresolved)])
 
 
 def _collect_us(providers,batch,selected,days,observed,full):
@@ -60,6 +149,11 @@ def _collect_us(providers,batch,selected,days,observed,full):
         coverage.update(status='INCOMPLETE' if incomplete else 'COMPLETE',incomplete=incomplete,
             raw_keys=len(raw_keys),split_keys=len(split_keys),paired_keys=len(paired),
             missing_raw_keys=len(missing_raw),missing_split_keys=len(missing_split),empty_symbols=len(no_keys))
+        if full:
+            try:_audit_active_us_scope(providers.alpaca,batch,query,selected,days,raw_keys,split_keys,coverage)
+            except Exception:
+                coverage.update(requested_scope_status=coverage['status'],status='INCOMPLETE',
+                    incomplete=True,active_scope_error_code='ACTIVE_SCOPE_AUDIT_FAILED')
         anchors={}
         for symbol,day in sorted(paired):anchors[symbol]=split[(symbol,day)]
         rows=[]

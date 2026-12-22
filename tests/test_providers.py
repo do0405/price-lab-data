@@ -89,6 +89,36 @@ def test_alpaca_raw_paging_and_repeated_token_fail_closed():
     assert s.calls[0][2]['params']['adjustment']=='raw'
 
 
+def test_alpaca_trade_gap_retains_paging_and_uses_ny_session_boundaries():
+    p=module();session=Session([Response({'trades':{'A':[]},'next_page_token':'next'}),
+        Response({'trades':{'A':[]},'next_page_token':None})])
+    provider=p.AlpacaProvider('fake','fake',client=p.HttpClient(session,min_interval=0))
+    proof=provider.fetch_daily_trade_gap('A',['2026-12-14','2026-12-15'],asof='2026-12-21',feed='sip')
+    assert proof['complete'] is True and len(proof['pages'])==2
+    assert proof['query']['start']=='2026-12-14T05:00:00+00:00'
+    assert proof['query']['end']=='2026-12-16T04:59:59.999999+00:00'
+    assert session.calls[0][2]['params']==proof['query']
+    assert session.calls[1][2]['params']=={**proof['query'],'page_token':'next'}
+
+
+def test_daily_us_provider_reconciles_historical_empty_and_active_trade_gap():
+    p=module();active=[dict(id=s,symbol=s,name=s,exchange='NASDAQ',status='active',tradable=True)
+        for s in ('A','B','QQQ','SPY')]
+    bar=dict(t='2026-12-14T05:00:00Z',o=10,h=12,l=9,c=11,v=100,vw=10.5)
+    values={s:[bar] for s in ('A','QQQ','SPY')}
+    session=Session([Response(active),Response(dict(bars=values)),Response(dict(corporate_actions={})),
+        Response(dict(bars=values)),Response(dict(trades={},next_page_token=None))])
+    alpaca=p.AlpacaProvider('fake','fake',client=p.HttpClient(session,min_interval=0))
+    seed=pd.DataFrame([dict(market='us',symbol='OLD',name='OLD',exchange='NASDAQ')])
+    batch=p.Providers(alpaca=alpaca,krx=object(),kis=object()).fetch_market_part('us',[pd.Timestamp('2026-12-14')],seed)
+    coverage=batch.provenance['price_pair_coverage']
+    assert coverage['status']=='COMPLETE' and coverage['requested_scope_status']=='INCOMPLETE'
+    assert (coverage['active_empty_symbols'],coverage['historical_empty_symbols'],coverage['no_sip_trade_keys'])==(1,1,1)
+    assert session.calls[-1][2]['params']['symbols']=='B'
+    assert set(batch.bars.symbol)=={'A','QQQ','SPY'}
+    assert set(batch.provenance['alpaca_query']['symbols'])=={'A','B','OLD','QQQ','SPY'}
+
+
 def test_alpaca_pins_current_entity_date_and_retains_exact_query(monkeypatch):
     p=module()
     class Clock:

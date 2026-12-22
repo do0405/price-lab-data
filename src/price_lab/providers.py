@@ -231,13 +231,13 @@ class AlpacaProvider:
         if not rows:raise ProviderError('Alpaca supported universe empty')
         frame=pd.DataFrame(rows);self._asset_cache[market]=frame
         return frame.copy()
-    def _pages(self,path,params,field):
+    def _pages(self,path,params,field,*,include_response=False):
         token=None;seen=set()
         for _ in range(100000):
             query={**params,**({'page_token':token} if token else {})}
             payload=self.client.request_json('GET','https://data.alpaca.markets'+path,headers=self._headers(),params=query)
             if field not in payload:raise ProviderError('Missing Alpaca '+field)
-            yield payload[field]
+            yield payload if include_response else payload[field]
             token=payload.get('next_page_token')
             if not token:return
             if not isinstance(token,str) or token in seen:raise ProviderError('Repeated or invalid page token')
@@ -293,6 +293,23 @@ class AlpacaProvider:
             frame.attrs['alpaca_crypto_query']=dict(symbols=crypto_requested,timeframe='1Day',
                 start=_day(min(wanted)),end=_day(max(wanted)+pd.Timedelta(days=1))+'T00:00:00Z')
         return frame
+
+    def fetch_daily_trade_gap(self,symbol,sessions,*,asof,feed):
+        """Retain bounded SIP trade responses for absent daily aggregates."""
+        if feed!='sip' or feed!=self.feed or not sessions or not isinstance(asof,str):
+            raise ProviderError('Invalid US daily trade gap scope')
+        if asof!='-' and pd.Timestamp(asof).date().isoformat()!=asof:
+            raise ProviderError('Invalid US daily trade gap asof')
+        start=pd.Timestamp(sessions[0]).normalize().tz_localize('America/New_York').tz_convert('UTC')
+        end=(pd.Timestamp(sessions[-1]).normalize()+pd.Timedelta(days=1)).tz_localize('America/New_York').tz_convert('UTC')-pd.Timedelta(microseconds=1)
+        query=dict(symbols=symbol,start=start.isoformat(),end=end.isoformat(),feed=feed,
+            asof=asof,limit=100,sort='asc')
+        pages=[]
+        for page in self._pages('/v2/stocks/trades',query,'trades',include_response=True):
+            pages.append(page)
+            if not page.get('next_page_token') or len(pages)>=2:break
+        return dict(query=query,pages=pages,complete=bool(pages) and not pages[-1].get('next_page_token'))
+
     def fetch_actions(self,start,end):
         result=[]
         for groups in self._pages('/v1/corporate-actions',{'start':_day(start),'end':_day(end),'limit':1000,'sort':'asc','data_quality':'complete'},'corporate_actions'):
@@ -549,6 +566,10 @@ class Providers:
         else:raise ProviderError('Unknown provider market')
         batch=MarketBatch(market,bars,universe,actions,list(sessions),{'actions_complete':True,'benchmarks_complete':True,
             'turnover':'KR exact provider value; US/crypto provider VWAP*volume','kr_actions':'KSD nominal/capital changes require relisting/reference confirmation'},tuple(deferred))
+        if market=='us' and not audit and {'observed_at','active_at_collection'}<=set(active.columns):
+            stamps=active.observed_at.dropna().unique()
+            if len(stamps)==1 and active.observed_at.notna().all() and active.active_at_collection.eq(True).all():
+                batch.provenance['us_active_directory']=dict(observed_at=str(stamps[0]),symbols=sorted(set(active.symbol)))
         if 'alpaca_query' in bars.attrs:batch.provenance['alpaca_query']=dict(bars.attrs['alpaca_query'])
         if 'alpaca_crypto_query' in bars.attrs:batch.provenance['alpaca_crypto_query']=dict(bars.attrs['alpaca_crypto_query'])
         from .price_validation_collect import collect_observations
