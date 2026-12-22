@@ -308,12 +308,14 @@ class AlpacaProvider:
         query=dict(symbols=','.join(symbols),start=start.isoformat(),end=end.isoformat(),feed=feed,
             asof=asof,limit=1000,sort='asc')
         if end>pd.Timestamp(datetime.now(timezone.utc))-pd.Timedelta(minutes=15):
-            return dict(query=query,pages=[],complete=False,deferred_reason='SIP_DAY_NOT_FINAL')
+            return dict(query=query,pages=[],complete=False,deferred_reason='SIP_DAY_NOT_FINAL',
+                observed_at=datetime.now(timezone.utc).isoformat())
         pages=[]
         for page in self._pages('/v2/stocks/trades',query,'trades',include_response=True):
             pages.append(page)
             if not page.get('next_page_token') or len(pages)>=2:break
-        return dict(query=query,pages=pages,complete=bool(pages) and not pages[-1].get('next_page_token'))
+        return dict(query=query,pages=pages,complete=bool(pages) and not pages[-1].get('next_page_token'),
+            observed_at=datetime.now(timezone.utc).isoformat())
 
     def fetch_actions(self,start,end):
         result=[]

@@ -111,7 +111,8 @@ def _audit_active_us_scope(alpaca,batch,query,selected,days,raw_keys,split_keys,
     batch.provenance['us_trade_gap_evidence']=proofs
     pair_gaps=raw_keys^split_keys;incomplete=bool(pair_gaps or unresolved)
     status='INCOMPLETE' if pair_gaps or unresolved-deferred else 'DEFERRED' if deferred else 'COMPLETE'
-    coverage.update(requested_scope_status=coverage['status'],status_scope='CURRENT_ACTIVE_DIRECTORY_AND_OBSERVED_PAIRS',
+    coverage.update(requested_scope_status='INCOMPLETE' if pair_gaps or empty else 'COMPLETE',
+        status_scope='CURRENT_ACTIVE_DIRECTORY_AND_OBSERVED_PAIRS',
         status=status,incomplete=incomplete,
         active_symbols=len(active),historical_symbols=len(requested-active),
         active_empty_symbols=len(empty&active),historical_empty_symbols=len(empty-active),
