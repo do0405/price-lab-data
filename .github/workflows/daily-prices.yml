@@ -1,6 +1,9 @@
 name: Encrypted daily price changes
 on:
   schedule:
+    # Unpublished Korean boards can appear overnight. Retry only missing sessions.
+    - cron: '20 8 * * 1-6'
+      timezone: Asia/Seoul
     # US daily bars become eligible at 10:30 Seoul time after the US session date.
     - cron: '30 10 * * *'
       timezone: Asia/Seoul
@@ -79,7 +82,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           FULL_AUDIT: ${{ inputs.audit && 'true' || 'false' }}
           INTEGRATION_ONLY: ${{ (inputs.integration_only || github.event.schedule == '17 */6 * * *') && 'true' || 'false' }}
-          KR_CLOSE: ${{ (inputs.kr_close || github.event.schedule == '37,52 15 * * 1-5' || github.event.schedule == '7,22 16 * * 1-5' || github.event.schedule == '7 17-19 * * 1-5') && 'true' || 'false' }}
+          KR_CLOSE: ${{ (inputs.kr_close || github.event.schedule == '20 8 * * 1-6' || github.event.schedule == '37,52 15 * * 1-5' || github.event.schedule == '7,22 16 * * 1-5' || github.event.schedule == '7 17-19 * * 1-5') && 'true' || 'false' }}
           US_FINALIZE: ${{ (inputs.us_finalize || github.event.schedule == '20 14 * * 2-6') && 'true' || 'false' }}
         run: |
           if [ "$INTEGRATION_ONLY" = "true" ]; then
