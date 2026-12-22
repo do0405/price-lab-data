@@ -75,6 +75,12 @@ def test_cot_contracts_keep_report_date_separate_from_capture():
     assert rows[0]['observation_date']=='2025-12-30'
     assert rows[0]['available_at']==NOW.isoformat()
     with pytest.raises(ValueError):normalized(s.task('POS_COT','2024','2024-12-31'),body)
+    retry=s.task('POS_COT','2025','2025-12-23')
+    growing=zipped(','.join(fields)+'\nE-MINI,2025-12-30,13874A,100,20,30,40\nE-MINI,2025-12-23,13874A,90,20,30,40\n')
+    s.validate_response(retry,growing)
+    before=normalized(retry,growing)
+    assert len(before)==4 and all(r['observation_date']=='2025-12-23' and r['available_at']==NOW.isoformat() for r in before)
+    with pytest.raises(ValueError,match='Empty'):s.validate_response(retry,body)
     legacy=zipped(','.join(fields).replace('Report_Date_as_YYYY-MM-DD','Report_Date_as_MM_DD_YYYY')+
                   '\nE-MINI S&P 500,12/28/2010,13874A,100,20,30,40\n')
     assert normalized(s.task('POS_COT','2010','2010-12-31'),legacy)[0]['observation_date']=='2010-12-28'

@@ -373,7 +373,10 @@ def records(request, body, *, finra_legacy=False):
         metrics = [x for x in reader.fieldnames if x=='Open_Interest_All' or re.fullmatch(r'(?:Dealer|Asset_Mgr|Lev_Money|Other_Rept|Tot_Rept|NonRept)_Positions_(?:Long|Short|Spread)_All',x)]
         for r in reader:
             observed = _date(r[datekey])
-            if observed[:4]!=entity or observed>day: raise ValueError('CFTC report year/date')
+            if observed[:4]!=entity: raise ValueError('CFTC report year/date')
+            # The annual file grows between the original task and a later retry.
+            # Only the requested prefix belongs to this task, with actual capture time.
+            if observed>day: continue
             for metric in metrics:
                 value = _number(r[metric])
                 if value is not None and value<0: raise ValueError('Negative CFTC contracts')
@@ -570,7 +573,9 @@ def normalize(source, body):
     for record in records(request,body):
         if record is None: continue
         if request['kind']=='POS_KIS_ETF_SNAPSHOT':
-            if request['requested_date']!=captured[:10]:raise ValueError('Undated ETF snapshot cannot be backdated')
+            # This endpoint has no date parameter. Queue dates can be stale
+            # when a request is retried, so date the observation by capture.
+            record['observation_date']=captured[:10]
             record['observation_time']=captured
         dates.add(record['observation_date'])
         if source.get('scope_start') and record['observation_date']<source['scope_start']:continue

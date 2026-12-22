@@ -382,12 +382,59 @@ def _retained_downloads(home, releases):
     return found
 
 
+def _retire_verified_downloads(root, receipts, key):
+    """While holding daily-transport, recover only authenticated, committed scratch."""
+    from .daily_delta_codec import open_package_with_identity
+    from .replay_inputs import _safe_path, sha256_file
+    from .storage_compression import _stamp
+    from .housekeeping import _closed_file
+    total = 0
+    if not key or not receipts:
+        return total
+    try:
+        home = _safe_path(Path(root)/'daily-download')
+        for folder in home.glob('daily-suffix-*'):
+            if not re.fullmatch(r'daily-suffix-[a-z0-9_]{8}',folder.name):
+                continue
+            try:
+                parts = list(_safe_path(folder).iterdir())
+            except (OSError, ValueError):
+                continue
+            for part in parts:
+                if not re.fullmatch('[0-9]+',part.name):
+                    continue
+                try:
+                    path = _safe_path(part/ASSET)
+                    if (not path.is_file() or path.stat().st_nlink != 1 or not _closed_file(path)
+                            or path.stat().st_size > MAX_ASSET_BYTES or list(part.iterdir()) != [path]):
+                        continue
+                    stamp, digest = _stamp(path), sha256_file(path)
+                    identity = open_package_with_identity(path,key=key)[1]
+                    sequence = identity['sequence']
+                    if (identity['stream_id'] != 'price-daily-v1' or sequence not in receipts
+                            or identity['package_sha256'] != receipts[sequence]
+                            or identity['previous_package_sha256'] != receipts.get(sequence-1)):
+                        continue
+                    if (sha256_file(_safe_path(path)) != digest or _stamp(path) != stamp
+                            or path.stat().st_nlink != 1 or not _closed_file(path)):
+                        continue
+                    path.unlink()
+                    total += stamp[2]
+                    part.rmdir()
+                    folder.rmdir()  # Only succeeds after the last part.
+                except (OSError, ValueError, KeyError, TypeError):
+                    continue
+    except (OSError, ValueError):
+        pass
+    return total
+
+
 def pull_latest(root,*,key=None,token=None,progress=None):
     """Local only: apply authenticated packages to the latest local DB parent."""
     import duckdb
     from . import daily_action_holds
     from .ingestion import managed_lock,current_reader
-    from .daily_delta_apply import apply_packages
+    from .daily_delta_apply import apply_packages, _receipts
     from .us_price_history import receipt_scan_pending
     root=Path(root);root.mkdir(parents=True,exist_ok=True)
     with managed_lock(root/'daily-transport'):
@@ -399,6 +446,8 @@ def pull_latest(root,*,key=None,token=None,progress=None):
                     row=db.execute("SELECT sequence,package_sha256 FROM daily_delta_receipts WHERE stream_id='price-daily-v1' ORDER BY sequence DESC LIMIT 1").fetchone()
                     if row:after,cursor_hash=row
                 pending_replay=bool(daily_action_holds.read(db)) or receipt_scan_pending(db)
+            receipts = _receipts(current) if after and (root/'daily-download').is_dir() else {}
+        _retire_verified_downloads(root, receipts, key or os.environ.get('PRICE_DATA_KEY'))
         releases=list_packages(after_sequence=after,expected_cursor_hash=cursor_hash,token=token);applied=[]
         if releases:
             from .price_remediation import held_daily
@@ -433,6 +482,10 @@ def pull_latest(root,*,key=None,token=None,progress=None):
                     'downloaded':True,'cloud_database':False}
             if result['status'] not in ('PUBLISHED','UNCHANGED','COMMITTED_RECOVERY_PENDING'):
                 raise ValueError('Daily package local validation failed; previous database retained')
+            if retained and result['status'] in ('PUBLISHED','UNCHANGED'):
+                with current_reader(root,verify=False) as current:
+                    receipts = _receipts(current)
+                _retire_verified_downloads(root, receipts, key or os.environ.get('PRICE_DATA_KEY'))
             applied=[{'sequence':package_metadata(release)['sequence'],'status':result['status'],
                 'package_sha256':package_metadata(release)['package_sha256']} for release in releases]
         else:
