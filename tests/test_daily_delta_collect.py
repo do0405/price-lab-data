@@ -46,6 +46,46 @@ def calendar(monkeypatch,days=None):
     return c
 
 
+def test_us_coverage_retry_survives_other_market_and_recent_overlap(monkeypatch):
+    days=[str(day.date()) for day in pd.date_range('2024-01-01',periods=12)]
+    c=calendar(monkeypatch,days);instant=datetime(2024,1,15,tzinfo=timezone.utc)
+    initial=bootstrap(days)
+    initial['us_coverage_retry_sessions']=[days[0],days[1]]
+    class Evidence(Provider):
+        def __init__(self,unresolved=()):super().__init__();self.unresolved=set(unresolved)
+        def fetch_market_part(self,market,sessions,assets,**kwargs):
+            batch=super().fetch_market_part(market,sessions,assets,**kwargs)
+            if market=='us':
+                pending=[str(day.date()) for day in sessions if str(day.date()) in self.unresolved]
+                batch.provenance['price_pair_coverage']=dict(status='INCOMPLETE' if pending else 'COMPLETE',
+                    status_scope='CURRENT_ACTIVE_DIRECTORY_AND_OBSERVED_PAIRS',
+                    unresolved_active_keys=[dict(symbol='OLD',session_date=day) for day in pending])
+            return batch
+    kr=c.collect_delta(Evidence(),bootstrap=initial,now=instant,kr_close=True)
+    assert kr['state']['us_coverage_retry_sessions']==days[:2]
+    provider=Evidence([days[0]])
+    retry=c.collect_delta(provider,prior_payload=kr,now=instant,us_finalize=True,overlap_sessions=1)
+    assert [(m,[str(d.date()) for d in dates]) for m,dates,*_ in provider.calls]==[('us',[days[0]])]
+    assert retry['state']['us_coverage_retry_sessions']==[days[1],days[0]]
+    provider=Evidence()
+    retry=c.collect_delta(provider,prior_payload=retry,now=instant,us_finalize=True)
+    assert retry['state']['us_coverage_retry_sessions']==[]
+    assert all(part['market']=='us' for part in retry['parts'])
+    done=c.collect_delta(Evidence(),prior_payload=retry,now=instant,us_finalize=True)
+    assert done['parts']==[]
+
+
+def test_us_coverage_missing_companion_and_unknown_audit_remain_pending():
+    from price_lab.daily_delta_collect import _coverage_retry
+    days=['2024-01-01','2024-01-02']
+    part=dict(sessions=days,provenance={'price_pair_coverage':{'status':'FAILED'}})
+    assert _coverage_retry(part,[])==days
+    part['provenance']['price_pair_coverage']={'status':'COMPLETE'}
+    assert _coverage_retry(part,days)==days
+    part['provenance']['price_pair_coverage']={'status':'INCOMPLETE','active_scope_error_code':'ACTIVE_SCOPE_AUDIT_FAILED'}
+    assert _coverage_retry(part,[])==days
+
+
 def test_repeated_pages_preserve_complete_observation_but_reject_conflicts(monkeypatch):
     c=calendar(monkeypatch)
     days=[pd.Timestamp('2024-01-02')]

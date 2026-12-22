@@ -116,7 +116,7 @@ def _assets(values):
 
 
 def _state(value):
-    _fields(value,('assets','sessions','watermarks','calendar_evidence'),('audit_cursor',))
+    _fields(value,('assets','sessions','watermarks','calendar_evidence'),('audit_cursor','us_coverage_retry_sessions'))
     _assets(value['assets'])
     for field in ('sessions','watermarks'):
         if not isinstance(value[field],dict) or set(value[field])!=set(MARKETS):raise ValueError('All required market state is required')
@@ -126,6 +126,12 @@ def _state(value):
     if not isinstance(value['calendar_evidence'],dict):raise ValueError('Calendar evidence mapping required')
     cursor=value.get('audit_cursor',{})
     if not isinstance(cursor,dict) or set(cursor)-set(MARKETS) or any(type(v) is not int or v<0 for v in cursor.values()):raise ValueError('Invalid audit cursor')
+    retries=value.get('us_coverage_retry_sessions',[])
+    us_sessions=set(value['sessions']['us'])
+    if (not isinstance(retries,list) or len(retries)>100_000 or
+            any(not isinstance(day,str) or day not in us_sessions for day in retries) or
+            len(set(retries))!=len(retries)):
+        raise ValueError('Invalid US coverage retry sessions')
 
 
 def validate_payload(payload):
@@ -265,7 +271,7 @@ def _authenticated_payload(raw,public,identity,validate):
 
 
 def _bootstrap_body(body):
-    _fields(body,('schema','anchor_sha256','assets','sessions','watermarks','calendar_evidence'),('audit_cursor',))
+    _fields(body,('schema','anchor_sha256','assets','sessions','watermarks','calendar_evidence'),('audit_cursor','us_coverage_retry_sessions'))
     _json_tree(body)
     if body['schema']!='price-delta-bootstrap-v1':raise ValueError('Invalid daily bootstrap schema')
     _hash(body['anchor_sha256']);_state({k:v for k,v in body.items() if k not in ('schema','anchor_sha256')})

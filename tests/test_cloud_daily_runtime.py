@@ -175,6 +175,23 @@ def test_kr_close_run_does_not_publish_empty_payload(monkeypatch,tmp_path):
     assert result['sequence']==6 and result['unchanged'] is True
 
 
+def test_us_finalize_run_skips_references_and_does_not_publish_empty_payload(monkeypatch,tmp_path):
+    from price_lab import daily_delta_collect as c,daily_delta_transport as t
+    monkeypatch.setattr(t,'newest_package',lambda:{'id':1})
+    monkeypatch.setattr(t,'load_package',lambda *a,**k:{'sequence':6})
+    def collect(*args,**kwargs):
+        assert kwargs['us_finalize'] and not kwargs['kr_close'] and not kwargs['audit']
+        assert kwargs['reference_fetch'] is None
+        return {'sequence':7,'parts':[]}
+    monkeypatch.setattr(c,'collect_delta',collect)
+    monkeypatch.setattr(t,'publish_package',lambda *a,**k:pytest.fail('Empty finalization published a package'))
+    module=pipeline_module()
+    monkeypatch.setattr(module,'official_reference_fetch',lambda:pytest.fail('US-only requested Korean references'))
+    result=module.run_pipeline(root=tmp_path,providers=object(),
+        now=__import__('datetime').datetime.fromisoformat('2026-11-15T14:20:00+09:00'),us_finalize=True)
+    assert result['sequence']==6 and result['status']=='NO_US_FINALIZATION_REQUIRED'
+
+
 def test_production_collector_imports_no_database_runtime():
     root=Path(__file__).resolve().parents[1]
     for relative in ('scripts/price_pipeline.py','src/price_lab/daily_delta_collect.py','src/price_lab/daily_delta_codec.py'):

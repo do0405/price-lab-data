@@ -90,7 +90,7 @@ def official_reference_fetch():
 
 
 def run_pipeline(*,root=None,audit=False,publish_only=False,integration_only=False,
-                 kr_close=False,providers=None,reference_fetch=None,bootstrap_path=None,now=None):
+                 kr_close=False,us_finalize=False,providers=None,reference_fetch=None,bootstrap_path=None,now=None):
     from price_lab.daily_delta_codec import verify_bootstrap,package_digest
     from price_lab.daily_delta_collect import collect_delta
     from price_lab.daily_delta_transport import newest_package,load_package,publish_package,record_periodic_status
@@ -115,15 +115,15 @@ def run_pipeline(*,root=None,audit=False,publish_only=False,integration_only=Fal
         providers=Providers(raw_dir=None,defer_empty_krx=True,defer_temporary_kis=True)
         for name in ('alpaca','krx','kis'):
             setattr(providers,name,observe_provider(getattr(providers,name),name))
-    if reference_fetch is None:reference_fetch=official_reference_fetch()
+    if reference_fetch is None and not us_finalize:reference_fetch=official_reference_fetch()
     instant=now or datetime.now(timezone.utc)
     # Audit rechecks one bounded historical window, alongside recent overlap.
-    audit=not kr_close and (audit or instant.weekday()==6)
+    audit=not (kr_close or us_finalize) and (audit or instant.weekday()==6)
     for publication_attempt in range(2):
         for attempt in range(2):
             try:
                 payload=collect_delta(providers,prior_payload=prior,bootstrap=bootstrap,now=instant,
-                    audit=audit,reference_fetch=reference_fetch,kr_close=kr_close)
+                    audit=audit,reference_fetch=reference_fetch,kr_close=kr_close,us_finalize=us_finalize)
                 break
             except ValueError as exc:
                 failure=re.fullmatch(r'Required market collection failed \(market=(us|kr|crypto|all); stage=(calendar|fetch); type=provider\)',str(exc))
@@ -131,8 +131,9 @@ def run_pipeline(*,root=None,audit=False,publish_only=False,integration_only=Fal
                 print(json.dumps(dict(event='collection_retry',market=failure[1],stage=failure[2],
                     attempt=2,maximum_attempts=2,wait_seconds=65)),flush=True)
                 time.sleep(65)
-        if kr_close and not payload['parts']:
-            result=dict(stage='kr_close',status='NO_NEW_KR_SESSION_READY',unchanged=True,
+        if (kr_close or us_finalize) and not payload['parts']:
+            result=dict(stage='us_finalize' if us_finalize else 'kr_close',
+                status='NO_US_FINALIZATION_REQUIRED' if us_finalize else 'NO_NEW_KR_SESSION_READY',unchanged=True,
                 sequence=prior['sequence'] if prior else 0,cloud_database=False)
             print(json.dumps(result),flush=True)
             return result
@@ -185,9 +186,10 @@ def main():
     mode.add_argument('--audit',action='store_true')
     mode.add_argument('--integration-only',action='store_true')
     mode.add_argument('--kr-close',action='store_true')
+    mode.add_argument('--us-finalize',action='store_true')
     args=parser.parse_args()
     assert_database_free_runtime()
-    run_pipeline(audit=args.audit,integration_only=args.integration_only,kr_close=args.kr_close)
+    run_pipeline(audit=args.audit,integration_only=args.integration_only,kr_close=args.kr_close,us_finalize=args.us_finalize)
     assert_database_free_runtime()
     print(json.dumps({'stage':'cloud_runtime_validation','database_engine_loaded':False,'database_files':0}),flush=True)
 

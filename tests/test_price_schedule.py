@@ -14,6 +14,9 @@ def local(day, time):
 @pytest.mark.parametrize('day,time,expected',[
     ('2026-12-05','10:19:59',False),('2026-12-05','10:20',True),
     ('2026-12-05','10:59:59',True),('2026-12-05','11:00',False),
+    ('2026-12-05','14:09:59',False),('2026-12-05','14:10',True),
+    ('2026-12-05','14:49:59',True),('2026-12-05','14:50',False),
+    ('2026-12-06','14:20',False),('2026-12-07','14:20',False),
     ('2026-12-05','20:26:59',False),('2026-12-05','20:27',True),
     ('2026-12-05','21:06:59',True),('2026-12-05','21:07',False),
     ('2026-12-04','15:27',True),('2026-12-04','16:51:59',True),
@@ -30,7 +33,7 @@ def test_actual_workflow_windows(day,time,expected):
 
 def test_every_actual_collection_trigger_is_protected_and_verification_is_not():
     starts=schedule.collection_schedule()
-    assert len(starts)==5
+    assert len(starts)==6
     assert all(zone=='Asia/Seoul' for _,zone in starts)
     for cron,zone in starts:
         minutes,hours,days=schedule._fields(cron)

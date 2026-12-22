@@ -118,8 +118,25 @@ def _chunks(wanted,all_days):
     if chunk:yield chunk
 
 
+def _coverage_retry(part,queue):
+    """Rotate attempted dates only when their US evidence is sufficient to decide."""
+    coverage=part['provenance'].get('price_pair_coverage',{})
+    sessions=set(part['sessions'])
+    failed=(coverage.get('status')=='FAILED' or coverage.get('active_scope_error_code') or
+        coverage.get('missing_raw_keys',0) or coverage.get('missing_split_keys',0))
+    if failed:
+        pending=sessions
+    elif coverage.get('status_scope')=='CURRENT_ACTIVE_DIRECTORY_AND_OBSERVED_PAIRS':
+        pending={key['session_date'] for key in coverage.get('unresolved_active_keys',[])}&sessions
+        if coverage.get('status')!='COMPLETE' and not pending:pending=sessions
+    else:
+        # Historical/legacy summaries cannot certify that an active gap healed.
+        return queue
+    return [day for day in queue if day not in sessions]+sorted(pending)
+
+
 def collect_delta(providers,prior_payload=None,bootstrap=None,now=None,
-                  overlap_sessions=5,audit=False,reference_fetch=None,reference_sessions=6,kr_close=False):
+                  overlap_sessions=5,audit=False,reference_fetch=None,reference_sessions=6,kr_close=False,us_finalize=False):
     """Return the next uncommitted payload; callers publish ready before saving it.
 
     Recent overlap is 1..20 completed sessions. A weekly audit adds at most20
@@ -130,7 +147,8 @@ def collect_delta(providers,prior_payload=None,bootstrap=None,now=None,
     if type(overlap_sessions) is not int or not 1<=overlap_sessions<=20:raise ValueError('Overlap must be one to twenty sessions')
     if type(reference_sessions) is not int or not 1<=reference_sessions<=6:raise ValueError('Reference window must be one to six sessions')
     if type(audit) is not bool:raise ValueError('Audit flag must be boolean')
-    if type(kr_close) is not bool or (kr_close and audit):raise ValueError('Invalid close collection mode')
+    if (type(kr_close) is not bool or type(us_finalize) is not bool or
+            sum((kr_close,us_finalize,audit))>1):raise ValueError('Invalid close collection mode')
     instant=pd.Timestamp(now if now is not None else datetime.now(timezone.utc))
     if instant.tzinfo is None:raise ValueError('Collection requires timezone-aware now')
     instant=instant.tz_convert('UTC')
@@ -150,7 +168,12 @@ def collect_delta(providers,prior_payload=None,bootstrap=None,now=None,
     universe={(a['market'],a['symbol']):a for a in state['assets']};parts=[];plans={};reference_days=[]
     state.setdefault('audit_cursor',{})
     audit_before=copy.deepcopy(state['audit_cursor'])
-    markets=('kr',) if kr_close else MARKETS
+    legacy_queue='us_coverage_retry_sessions' not in state
+    retry_queue=state.get('us_coverage_retry_sessions',[])
+    if legacy_queue and prior_payload:
+        for part in prior_payload['parts']:
+            if part['market']=='us':retry_queue=_coverage_retry(part,retry_queue)
+    markets=('kr',) if kr_close else ('us',) if us_finalize else MARKETS
     stage='calendar';market='all'
     try:
         original_state_bytes=len(_canonical(state));payload_bytes=original_state_bytes
@@ -179,7 +202,10 @@ def collect_delta(providers,prior_payload=None,bootstrap=None,now=None,
             # Preserve authenticated history, but publication eligibility also
             # applies to overlap, audit and reference requests for known dates.
             wanted=eligible-known_set
-            if not kr_close:wanted.update(published[-overlap_sessions:])
+            if not (kr_close or us_finalize):wanted.update(published[-overlap_sessions:])
+            if market=='us':
+                if us_finalize and legacy_queue:wanted.update(published[-1:])
+                wanted.update([pd.Timestamp(day) for day in retry_queue if pd.Timestamp(day) in eligible][:overlap_sessions])
             if market=='kr':
                 reference_scope=sorted(wanted) if kr_close else published
                 reference_days=[str(d.date()) for d in reference_scope[-reference_sessions:]]
@@ -236,6 +262,7 @@ def collect_delta(providers,prior_payload=None,bootstrap=None,now=None,
                         sessions=[str(day.date()) for day in sorted(deferred)])),flush=True)
                     if not days:continue
                 part=_part(batch,market,days,action_start)
+                if market=='us':retry_queue=_coverage_retry(part,retry_queue)
                 stage='encode'
                 payload_bytes+=len(_canonical(part))
                 if payload_bytes>MAX_RAW_BYTES:raise ValueError('Package raw size limit exceeded')
@@ -264,6 +291,8 @@ def collect_delta(providers,prior_payload=None,bootstrap=None,now=None,
         from .providers import ProviderError
         category='provider' if isinstance(exc,ProviderError) else 'validation' if isinstance(exc,ValueError) else 'other'
         raise ValueError(f'Required market collection failed (market={market}; stage={stage}; type={category})') from None
+    if not legacy_queue or 'us' in markets or retry_queue:
+        state['us_coverage_retry_sessions']=retry_queue
     state['assets']=sorted(universe.values(),key=lambda a:(a['market'],a['symbol']))
     state['calendar_evidence']=_native(copy.deepcopy(getattr(providers,'calendar_evidence',state['calendar_evidence'])))
     payload_bytes+=len(_canonical(state))-original_state_bytes+1024

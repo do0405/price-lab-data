@@ -32,6 +32,20 @@ def test_authenticated_package_roundtrip_and_canonical_digest(tmp_path):
     assert b'SPY' not in path.read_bytes() and b'BTC/USD' not in path.read_bytes()
 
 
+@pytest.mark.parametrize('retries',[['2024-01-03','2024-01-03'],['2024-01-05'],[{}],'2024-01-03'])
+def test_coverage_retry_queue_rejects_unauthenticated_session_labels(retries):
+    from price_lab.daily_delta_codec import validate_payload
+    original=payload();original['state']['us_coverage_retry_sessions']=retries
+    with pytest.raises(ValueError,match='coverage retry'):validate_payload(original)
+
+
+def test_coverage_retry_queue_order_is_authenticated(tmp_path):
+    from price_lab.daily_delta_codec import seal_package,open_package
+    original=payload();original['state']['us_coverage_retry_sessions']=['2024-01-04','2024-01-03']
+    path=tmp_path/'queue';seal_package(original,path,b'x'*32)
+    assert open_package(path,b'x'*32)==original
+
+
 @pytest.mark.parametrize('mutation',['sequence','previous','date','watermark','duplicate','unknown','nan','secret'])
 def test_payload_schema_rejects_unsafe_or_inconsistent_values(mutation):
     from price_lab import daily_delta_codec as c
