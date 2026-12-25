@@ -27,6 +27,10 @@ BENCHMARKS={'us':('SPY','QQQ'),'kr':('069500','229200'),'crypto':('BTC/USD',)}
 class ProviderError(RuntimeError):pass
 
 
+class ProviderTransportError(ProviderError):
+    """No HTTP response arrived within the bounded retries."""
+
+
 class KrxEmptyBoard(ProviderError):pass
 
 
@@ -101,7 +105,7 @@ class HttpClient:
                 with policy.permit(key,token=endpoint.path=='/oauth2/tokenP') if policy else nullcontext():
                     response=self.session.request(method,url,headers=headers,params=dict(params or {}),json=body,timeout=(15,90),allow_redirects=False)
             except requests.RequestException:
-                if attempt==self.retries:raise ProviderError('Provider transport exhausted retries') from None
+                if attempt==self.retries:raise ProviderTransportError('Provider transport exhausted retries') from None
                 self.sleep(min(30,2**attempt));continue
             code=response.status_code
             if code==429 and policy:
@@ -566,7 +570,9 @@ class Providers:
                 from .price_source_selection import complete_kr_price_bars
                 bars=complete_kr_price_bars(bars,self.kis,sessions,expected_symbols=universe.symbol)
                 actions=self.kis.fetch_actions(action_start,max(sessions))
-            except KisTemporaryError:
+            except (KisTemporaryError,ProviderTransportError):
+                # Only KIS is called in this block; an outage there must not
+                # discard the already independent US and crypto collection.
                 if not self.defer_temporary_kis:raise
                 return MarketBatch(market,pd.DataFrame(),universe,[],[],
                     {'deferred_reason':'KIS_TEMPORARY_ERROR'},requested_sessions)

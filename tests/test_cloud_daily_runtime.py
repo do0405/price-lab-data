@@ -272,6 +272,51 @@ def test_temporary_kis_failure_defers_kr_prices_without_approving_missing_action
     assert result.provenance=={'deferred_reason':'KIS_TEMPORARY_ERROR'}
 
 
+@pytest.mark.parametrize('failing_path',['/oauth2/tokenP','/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice'])
+def test_unreachable_kis_defers_kr_prices_like_a_temporary_business_error(failing_path):
+    import pandas as pd
+    import requests
+    from price_lab.providers import HttpClient,KisProvider,Providers
+    days=list(pd.to_datetime(['2024-01-03','2024-01-04']))
+    class Krx:
+        def fetch_day(self,day):return pd.DataFrame(),pd.DataFrame()
+    class Session:
+        def request(self,method,url,**kwargs):
+            if url.endswith(failing_path):raise requests.ConnectionError('PRIVATE')
+            class Response:
+                status_code=200;headers={}
+                def json(self):return {'access_token':'PRIVATE'}
+            return Response()
+    kis=KisProvider('PRIVATE','PRIVATE',HttpClient(Session(),retries=1,min_interval=0,sleep=lambda _:None))
+    provider=Providers(alpaca=object(),krx=Krx(),kis=kis,defer_empty_krx=True,defer_temporary_kis=True)
+    result=provider.fetch_market_part('kr',days,pd.DataFrame(columns=['market','symbol']))
+    assert result.deferred_sessions==tuple(days) and result.completed_sessions==[]
+    assert result.bars.empty and result.actions==[]
+    assert result.provenance=={'deferred_reason':'KIS_TEMPORARY_ERROR'}
+
+
+@pytest.mark.parametrize('failure',['rejected','krx_transport','not_deferring'])
+def test_only_unreachable_kis_is_deferred(failure):
+    import pandas as pd
+    import requests
+    from price_lab.providers import HttpClient,KisProvider,ProviderError,Providers
+    days=list(pd.to_datetime(['2024-01-03']))
+    class Session:
+        def request(self,*args,**kwargs):
+            if failure!='rejected':raise requests.ConnectionError('PRIVATE')
+            class Response:
+                status_code=403;headers={}
+            return Response()
+    client=HttpClient(Session(),retries=0,min_interval=0,sleep=lambda _:None)
+    class Krx:
+        def fetch_day(self,day):
+            if failure=='krx_transport':client.request_json('GET','https://example.test/prices')
+            return pd.DataFrame(),pd.DataFrame()
+    provider=Providers(alpaca=object(),krx=Krx(),kis=KisProvider('PRIVATE','PRIVATE',client),
+        defer_empty_krx=True,defer_temporary_kis=failure!='not_deferring')
+    with pytest.raises(ProviderError):provider.fetch_market_part('kr',days,pd.DataFrame(columns=['market','symbol']))
+
+
 def test_unclassified_kis_business_error_is_not_retried():
     from price_lab.providers import KisProvider,ProviderError
     calls=[]

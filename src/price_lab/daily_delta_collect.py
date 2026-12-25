@@ -184,9 +184,9 @@ def collect_delta(providers,prior_payload=None,bootstrap=None,now=None,
             actual=_days(completed_sessions(market,known[0],now=instant))
             if any(d>instant.tz_localize(None).normalize() for d in actual):raise ValueError('Future provider session rejected')
             if hasattr(providers,'reconcile_sessions'):
-                from .providers import KisTemporaryError
+                from .providers import KisTemporaryError,ProviderTransportError
                 try:reconciled=_days(providers.reconcile_sessions(market,list(actual),list(known)))
-                except KisTemporaryError:
+                except (KisTemporaryError,ProviderTransportError):
                     if market!='kr' or not getattr(providers,'defer_temporary_kis',False):raise
                     plans[market]=(known,[])
                     print(json.dumps(dict(event='collection_deferred',market=market,reason='KIS_CALENDAR_DEFERRED')),flush=True)

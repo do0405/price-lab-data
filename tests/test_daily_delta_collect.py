@@ -124,16 +124,17 @@ def test_missing_sessions_overlap_assets_and_chain_are_db_free(monkeypatch):
     assert second['sequence']==2 and second['previous_package_sha256']==package_digest(first)
 
 
-@pytest.mark.parametrize('phase',['calendar','fetch'])
+@pytest.mark.parametrize('phase',['calendar','calendar_unreachable','fetch'])
 def test_temporary_kis_defer_preserves_kr_cursor_and_authenticated_other_markets(monkeypatch,tmp_path,capsys,phase):
     import json
-    from price_lab.providers import KisTemporaryError
+    from price_lab.providers import KisTemporaryError,ProviderTransportError
     from price_lab.daily_delta_codec import seal_package,open_package,package_digest
     c=calendar(monkeypatch);initial=bootstrap();before=copy.deepcopy(initial)
     class Pending(Provider):
         defer_temporary_kis=True
         def reconcile_sessions(self,market,days,known):
             if market=='kr' and phase=='calendar':raise KisTemporaryError('OPSQ0008')
+            if market=='kr' and phase=='calendar_unreachable':raise ProviderTransportError('Provider transport exhausted retries')
             return days
         def fetch_market_part(self,market,sessions,assets,**kwargs):
             if market=='kr' and phase=='fetch':
