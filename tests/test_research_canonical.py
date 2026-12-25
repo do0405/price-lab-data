@@ -227,3 +227,29 @@ def test_canonical_exact_head_requires_ready_matching_metadata(monkeypatch, kind
     monkeypatch.setattr(wire, '_api', api)
     with pytest.raises(ValueError):
         wire.canonical_newest(head(1, 'a' * 64))
+
+
+def test_canonical_ancestry_continues_by_exact_tag_beyond_the_listing_cap(monkeypatch):
+    first=release(1,'a'*64);second=release(2,'b'*64,'a'*64);third=release(3,'c'*64,'b'*64);orphan=release(2,'d'*64,'a'*64)
+    tagged={r['tag_name']:r for r in (first,second,orphan)};calls=[]
+    def api(method,path,**kwargs):
+        calls.append(path)
+        if path.endswith('&page=1'):return [third]+[dict(tag_name='unrelated')]*99
+        if path.startswith('/releases?'):raise wire.ResearchAPIHTTPError(422)
+        return tagged[path.removeprefix('/releases/tags/')]
+    monkeypatch.setattr(wire,'_api',api)
+    assert wire.canonical_packages(head(3,'c'*64),after_sequence=1,expected_cursor_hash='a'*64)==[second,third]
+    # The applied cursor's own release must still exist, as in a full listing.
+    assert calls[2:]==['/releases/tags/'+r['tag_name'] for r in (second,first)]
+    with pytest.raises(ValueError,match='cursor mismatch'):
+        wire.canonical_packages(head(3,'c'*64),after_sequence=1,expected_cursor_hash='f'*64)
+
+
+def test_canonical_tag_walk_is_bounded(monkeypatch):
+    tip=release(3,'c'*64,'b'*64)
+    def api(method,path,**kwargs):
+        if path.endswith('&page=1'):return [tip]+[dict(tag_name='unrelated')]*99
+        if path.startswith('/releases?'):raise wire.ResearchAPIHTTPError(422)
+        return release(2,'b'*64,'a'*64)
+    monkeypatch.setattr(wire,'_api',api);monkeypatch.setattr(wire,'MAX_TAG_LOOKUPS',1)
+    with pytest.raises(ValueError,match='bound reached'):wire.canonical_packages(head(3,'c'*64))

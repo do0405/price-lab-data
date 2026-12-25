@@ -65,9 +65,70 @@ def test_busy_owner_does_no_source_send_or_publication(tmp_path,monkeypatch):
 def test_cloud_yields_after_closed_batch_and_local_immediately_continues(tmp_path,monkeypatch,role,expected):
     owner=Owner(role=role,yielding=True);p,fetched,published=setup(tmp_path,monkeypatch,owner)
     out=p.run_pipeline(owner=owner,max_requests=1,max_batches=2)
-    assert out['batches']==expected and len(fetched)==expected and len(published)==expected
-    assert owner.calls.count('commit')==expected
+    assert out['batches']==len(published)==1 and len(fetched)==expected
+    assert len(published[0]['records'])==expected
+    assert owner.calls.count('commit')==1
     assert owner.calls[-1]=='release'
+
+
+@pytest.mark.parametrize('bound',['MAX_BUFFERED_RECORDS','PUBLISH_SECONDS'])
+def test_buffered_records_publish_in_order_when_a_bound_is_reached(tmp_path,monkeypatch,bound):
+    from price_lab.research_delta_codec import package_digest
+    owner=Owner(role='local');p,fetched,published=setup(tmp_path,monkeypatch,owner)
+    monkeypatch.setattr(p,bound,1 if bound=='MAX_BUFFERED_RECORDS' else 0)
+    p.run_pipeline(owner=owner,max_requests=1,max_batches=2)
+    assert [len(x['records']) for x in published]==[1,1]
+    assert [x['sequence'] for x in published]==[1,2]
+    assert published[1]['previous_package_sha256']==package_digest(published[0])
+
+
+def repeated_task(p,monkeypatch):
+    from price_lab import research_delta_collect as collect
+    original=collect.collect_batch;first=[]
+    def batch(state,**kwargs):
+        result=original(state,**kwargs)
+        if first:result['records']=[{**first[0],'retrieved_at':result['records'][0]['retrieved_at']}]
+        else:first.extend(result['records'])
+        return result
+    monkeypatch.setattr(collect,'collect_batch',batch)
+
+
+def test_a_repeated_task_starts_a_new_package_instead_of_an_invalid_one(tmp_path,monkeypatch):
+    owner=Owner(role='local');p,fetched,published=setup(tmp_path,monkeypatch,owner);repeated_task(p,monkeypatch)
+    p.run_pipeline(owner=owner,max_requests=1,max_batches=2)
+    assert [len(x['records']) for x in published]==[1,1]
+    assert published[0]['records'][0]['task']==published[1]['records'][0]['task']
+
+
+def test_records_exceeding_one_package_are_split_before_publication(tmp_path,monkeypatch):
+    owner=Owner(role='local');p,fetched,published=setup(tmp_path,monkeypatch,owner)
+    monkeypatch.setattr(p,'MAX_PACKAGE_BYTES',1)
+    p.run_pipeline(owner=owner,max_requests=1,max_batches=2)
+    assert [len(x['records']) for x in published]==[1,1]
+
+
+def test_a_later_batch_failure_keeps_already_collected_records(tmp_path,monkeypatch):
+    from price_lab import research_delta_collect as collect
+    owner=Owner(role='local');p,fetched,published=setup(tmp_path,monkeypatch,owner)
+    original=collect.collect_batch;calls=[]
+    def batch(*args,**kwargs):
+        calls.append(1)
+        if len(calls)==2:raise ValueError('second batch failed')
+        return original(*args,**kwargs)
+    monkeypatch.setattr(collect,'collect_batch',batch)
+    with pytest.raises(ValueError,match='second batch failed'):
+        p.run_pipeline(owner=owner,max_requests=1,max_batches=3)
+    assert [len(x['records']) for x in published]==[1] and owner.calls[-1]=='release'
+
+
+def test_a_lost_lease_discards_the_unpublished_buffer(tmp_path,monkeypatch):
+    owner=Owner(role='local');p,fetched,published=setup(tmp_path,monkeypatch,owner)
+    def guard(force=False):
+        if fetched and force:raise RuntimeError('lease lost')
+    owner.guard=guard
+    with pytest.raises(RuntimeError,match='lease lost'):
+        p.run_pipeline(owner=owner,max_requests=1,max_batches=3)
+    assert len(fetched)==1 and not published
 
 
 def test_lost_owner_never_sends_or_publishes_and_releases(tmp_path,monkeypatch):
@@ -95,3 +156,13 @@ def test_local_takeover_rechecks_only_old_transport_failures_without_resetting_h
     assert p.takeover_state(prior,Owner(role='cloud'),now)==state
     prior['collected_at']=(now-timedelta(seconds=30)).isoformat()
     assert p.takeover_state(prior,Owner(role='local'),now)==state
+
+
+def test_a_failed_head_commit_never_uploads_the_same_buffer_twice(tmp_path,monkeypatch):
+    owner=Owner(role='local');p,fetched,published=setup(tmp_path,monkeypatch,owner)
+    def commit(payload):raise ValueError('Ownership update could not be confirmed')
+    owner.commit_head=commit
+    monkeypatch.setattr(p,'MAX_BUFFERED_RECORDS',1)
+    with pytest.raises(ValueError,match='could not be confirmed'):
+        p.run_pipeline(owner=owner,max_requests=1,max_batches=3)
+    assert len(published)==1

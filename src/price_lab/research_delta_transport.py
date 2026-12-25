@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 import requests
 from .daily_delta_transport import (
     PackageDownloadHTTPError, _IncompleteDiscovery, _confirm_catalog, _package_tag,
-    _package_metadata, _list_catalog, _newest_catalog, _download_package,
+    _package_metadata, _list_catalog, _newest_catalog, _download_package, _release_page,
 )
 
 REPOSITORY='do0405/price-lab-data'
@@ -29,6 +29,7 @@ ASSET='research.pldelta'
 MAX_ASSET_BYTES=129*1024**2
 MAX_RECEIVE_PACKAGES=1000
 MAX_PAGES=100
+MAX_TAG_LOOKUPS=4000
 _HEX=re.compile(r'[0-9a-f]{64}')
 UNSET=object()
 _DISCOVERY_ATTEMPTS=3
@@ -143,9 +144,11 @@ def _canonical_packages(head,*,after_sequence,expected_cursor_hash,token):
         return []
     if after_sequence>head['sequence']:
         raise ValueError('Canonical research package rollback detected')
-    found={};selected=[];sequence=head['sequence'];digest=head['package_sha256'];listed=False
+    found={};selected=[];sequence=head['sequence'];digest=head['package_sha256'];listed=False;lookups=0
     for page in range(1,MAX_PAGES+1):
-        rows=_api('GET',f'/releases?per_page=100&page={page}',token=token)
+        rows=_release_page(_api,page,token=token)
+        capped=rows is None
+        if capped:rows=[]
         if not isinstance(rows,list) or len(rows)>100:raise ValueError('Invalid research package listing')
         listed=listed or bool(rows)
         for release in rows:
@@ -156,7 +159,13 @@ def _canonical_packages(head,*,after_sequence,expected_cursor_hash,token):
             if identity in found and package_metadata(found[identity])!=meta:
                 raise ValueError('Conflicting canonical research package metadata')
             found[identity]=release
-        while (sequence,digest) in found:
+        while capped or (sequence,digest) in found:
+            if (sequence,digest) not in found:
+                # Each predecessor digest names its exact tag, so the walk
+                # needs no listing beyond GitHub's 1000-release cap.
+                if lookups>=MAX_TAG_LOOKUPS:raise ValueError('Canonical research package discovery bound reached')
+                lookups+=1
+                found[(sequence,digest)]=canonical_newest(dict(sequence=sequence,package_sha256=digest),token=token)
             release=found[(sequence,digest)];meta=package_metadata(release)
             if sequence==after_sequence:
                 if digest!=expected_cursor_hash:

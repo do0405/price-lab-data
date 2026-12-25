@@ -23,6 +23,7 @@ PURPOSE='price-daily-delta'
 ASSET='daily.pldelta'
 MAX_ASSET_BYTES=513*1024**2
 MAX_PAGES=100
+MAX_TAG_LOOKUPS=4000
 _HEX=re.compile(r'[0-9a-f]{64}')
 _DISCOVERY_ATTEMPTS=3
 TRANSIENT_DOWNLOAD_HTTP_STATUSES=(408,500,502,503,504)
@@ -103,6 +104,54 @@ def _package_metadata(release, *, kind, purpose, stream_id, asset_name, max_asse
     return meta
 
 
+def _release_page(api,page,*,token):
+    """One listing page, or None once GitHub's 1000-release listing cap is hit."""
+    try:return api('GET',f'/releases?per_page=100&page={page}',token=token)
+    except RuntimeError as exc:
+        if page==1 or not str(exc).endswith('HTTP 422'):raise
+        return None
+
+
+def _tagged_identities(*,kind,api,token):
+    """Digests by sequence. Tag references are complete and exist only once published."""
+    rows=api('GET',f'/git/matching-refs/tags/delta-{kind}-',token=token)
+    pattern=re.compile(rf'refs/tags/delta-{kind}-([0-9]{{12,19}})-([0-9a-f]{{64}})')
+    found={}
+    if not isinstance(rows,list):raise ValueError(f'Invalid {kind} package tag listing')
+    for row in rows:
+        match=pattern.fullmatch(row.get('ref','')) if isinstance(row,dict) else None
+        if match is None:raise ValueError(f'Invalid {kind} package tag listing')
+        found.setdefault(int(match[1]),set()).add(match[2])
+    return found
+
+
+def _tagged_release(sequence,digests,*,kind,api,metadata,token):
+    if len(digests)!=1:raise ValueError(f'Conflicting {kind} packages at one sequence')
+    digest=next(iter(digests));tag=_package_tag(sequence,digest,kind=kind)
+    release=api('GET','/releases/tags/'+tag,token=token);meta=metadata(release)
+    if (meta['sequence'],meta['package_sha256'])!=(sequence,digest):
+        raise ValueError(f'{kind.capitalize()} package tag does not match content identity')
+    return release,meta
+
+
+def _list_tagged_catalog(*,kind,api,metadata,after_sequence,expected_cursor_hash,token):
+    """The same contiguous suffix as a full listing, from one tag snapshot."""
+    tagged=_tagged_identities(kind=kind,api=api,token=token);latest=max(tagged,default=0)
+    if latest<after_sequence or not latest:raise _IncompleteDiscovery(f'Remote {kind} package rollback detected')
+    if after_sequence and after_sequence not in tagged:raise _IncompleteDiscovery(f'Applied {kind} cursor is missing from the remote log')
+    if after_sequence and tagged[after_sequence]!={expected_cursor_hash}:
+        raise ValueError(f'Remote {kind} cursor conflicts with locally applied content')
+    if latest-after_sequence>MAX_TAG_LOOKUPS:
+        raise ValueError(f'{kind.capitalize()} package discovery bound reached; earlier pages required')
+    releases=[];previous=expected_cursor_hash if after_sequence else None
+    for sequence in range(after_sequence+1,latest+1):
+        if sequence not in tagged:raise _IncompleteDiscovery(f'{kind.capitalize()} package sequence gap')
+        release,meta=_tagged_release(sequence,tagged[sequence],kind=kind,api=api,metadata=metadata,token=token)
+        if meta['previous_package_sha256']!=previous:raise ValueError(f'{kind.capitalize()} package predecessor mismatch')
+        previous=meta['package_sha256'];releases.append(release)
+    return releases
+
+
 def _list_catalog(*, kind, api, metadata, after_sequence, expected_cursor_hash, max_pages, max_pages_limit, token):
     if type(after_sequence) is not int or after_sequence<0 or not 1<=max_pages<=max_pages_limit:
         raise ValueError(f'Invalid {kind} package discovery bounds')
@@ -110,7 +159,10 @@ def _list_catalog(*, kind, api, metadata, after_sequence, expected_cursor_hash, 
         raise ValueError(f'Applied {kind} cursor hash is required')
     found={};seen_sequences={};reached_cursor=False;matched_cursor=False;latest_remote=0;listed=False
     for page in range(1,max_pages+1):
-        rows=api('GET',f'/releases?per_page=100&page={page}',token=token)
+        rows=_release_page(api,page,token=token)
+        if rows is None:
+            return _list_tagged_catalog(kind=kind,api=api,metadata=metadata,after_sequence=after_sequence,
+                                        expected_cursor_hash=expected_cursor_hash,token=token)
         if not isinstance(rows,list) or len(rows)>100:raise ValueError(f'Invalid {kind} package listing')
         listed=listed or bool(rows)
         for release in rows:
@@ -149,7 +201,11 @@ def _list_catalog(*, kind, api, metadata, after_sequence, expected_cursor_hash, 
 def _newest_catalog(*, kind, api, metadata, max_pages, token):
     # A producer needs only the latest authenticated state, not the complete log.
     for page in range(1,max_pages+1):
-        rows=api('GET',f'/releases?per_page=100&page={page}',token=token)
+        rows=_release_page(api,page,token=token)
+        if rows is None:
+            tagged=_tagged_identities(kind=kind,api=api,token=token)
+            if not tagged:raise ValueError(f'Latest {kind} package discovery bound reached; refusing a new bootstrap')
+            return _tagged_release(max(tagged),tagged[max(tagged)],kind=kind,api=api,metadata=metadata,token=token)[0]
         if not isinstance(rows,list) or len(rows)>100:raise ValueError(f'Invalid {kind} package listing')
         found=[]
         for release in rows:

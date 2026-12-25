@@ -17,6 +17,7 @@ def test_identity_checks_run_on_code_changes_and_before_daily_collection():
     change=(workflows/'price-identity.yml').read_text(encoding='utf-8')
     daily=(workflows/'daily-prices.yml').read_text(encoding='utf-8')
     assert '  push:' in change and '  pull_request:' in change
+    assert '    branches: [main]' in change.split('  pull_request:')[0], 'Release tags must not start code checks'
     assert 'contents: read' in change and 'persist-credentials: false' in change
     assert all(token not in change for token in ('secrets.', 'contents: write','pull_request_target:'))
     suite='tests/test_cloud_daily_runtime.py'

@@ -100,15 +100,15 @@ def test_closed_batches_immediately_continue_without_schedule_wait(tmp_path,monk
     monkeypatch.setattr(wire,'publish_package',publish)
     ticks=[]
     result=p.run_pipeline(seconds=420,max_requests=1,max_batches=2,service_tick=lambda:ticks.append(len(published)))
-    assert result['batches']==2 and len(published)==2
-    assert ticks==[1,2], 'Local service runs only after closed batch publication'
-    assert published[1]['previous_package_sha256']==package_digest(published[0])
-    if already_seen:assert not published[0]['records'] and not published[1]['records']
-    else:assert published[0]['records'][0]['task']!=published[1]['records'][0]['task']
+    assert result['source_requests']==2 and result['batches']==len(published)==1
+    assert ticks==[0,0], 'Local service advances after every closed batch, before publication'
+    if already_seen:assert not published[0]['records'],'Rechecks leave one final checkpoint, not one per batch'
+    else:assert len({str(r['task']) for r in published[0]['records']})==2
+    assert published[0]['state']['discovery']['last_send_at']['krx']
     old_ids=set(reservations);reservations.clear()
     p.run_pipeline(seconds=420,max_requests=1,max_batches=1)
     assert old_ids.isdisjoint(reservations),'A new producer invocation cannot reuse HTTP reservations'
-    prior=published[1];before=package_digest(prior);published.clear()
+    prior=published[0];before=package_digest(prior);published.clear()
     monkeypatch.setattr(wire,'newest_package',lambda:{'id':1})
     monkeypatch.setattr(wire,'load_package',lambda *a,**k:prior)
     monkeypatch.setattr(research_quota,'reserve_requests',lambda counts,**kwargs:dict(status='WAITING_QUOTA',

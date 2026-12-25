@@ -451,3 +451,62 @@ def test_listing_confirmation_requests_a_fresh_response(monkeypatch,module):
     monkeypatch.setattr(wire.requests,'request',request)
     assert wire._api('GET','/releases?per_page=100&page=1')==[]
     assert headers[0]['Cache-Control']=='no-cache'
+
+
+def capped_catalog(rows,refs,calls):
+    """GitHub stops listing releases at 1000; tag references are complete."""
+    def api(method,path,**kwargs):
+        calls.append(path)
+        if path.startswith('/releases?'):
+            if path.endswith('&page=1'):return [dict(tag_name='delta-research-other')]*100
+            raise RuntimeError('Daily package API failed: HTTP 422')
+        if path=='/git/matching-refs/tags/delta-daily-':return [dict(ref='refs/tags/'+tag) for tag in refs]
+        found={r['tag_name']:r for r in rows}.get(path.removeprefix('/releases/tags/'))
+        if found is None:raise RuntimeError('Daily package API failed: HTTP 404')
+        return found
+    return api
+
+
+def test_newest_package_is_found_beyond_the_release_listing_cap(monkeypatch):
+    from price_lab import daily_delta_transport as t
+    rows=[metadata(),metadata(2,'c'*64,'a'*64)];calls=[]
+    monkeypatch.setattr(t,'_api',capped_catalog(rows,[r['tag_name'] for r in rows],calls))
+    assert t.newest_package()==rows[1]
+    assert calls[-1]=='/releases/tags/'+rows[1]['tag_name']
+
+
+def test_package_suffix_is_complete_beyond_the_release_listing_cap(monkeypatch):
+    from price_lab import daily_delta_transport as t
+    rows=[metadata(),metadata(2,'c'*64,'a'*64),metadata(3,'d'*64,'c'*64)]
+    monkeypatch.setattr(t,'_api',capped_catalog(rows,[r['tag_name'] for r in rows],[]))
+    assert t.list_packages(after_sequence=1,expected_cursor_hash='a'*64)==rows[1:]
+    assert t.list_packages(after_sequence=3,expected_cursor_hash='d'*64)==[]
+
+
+@pytest.mark.parametrize('problem',['fork','gap','cursor','predecessor','rollback','missing'])
+def test_tagged_log_beyond_the_cap_keeps_integrity_checks(monkeypatch,problem):
+    from price_lab import daily_delta_transport as t
+    rows=[metadata(),metadata(2,'c'*64,'a'*64)];after,cursor=1,'a'*64
+    if problem=='fork':rows.append(metadata(2,'e'*64,'a'*64))
+    elif problem=='gap':rows=[metadata(),metadata(3,'d'*64,'c'*64)]
+    elif problem=='cursor':cursor='f'*64
+    elif problem=='predecessor':rows[1]=metadata(2,'c'*64,'f'*64)
+    elif problem=='rollback':after,cursor=5,'f'*64
+    refs=[] if problem=='missing' else [r['tag_name'] for r in rows]
+    monkeypatch.setattr(t,'_api',capped_catalog(rows,refs,[]))
+    with pytest.raises(ValueError):t.list_packages(after_sequence=after,expected_cursor_hash=cursor)
+
+
+@pytest.mark.parametrize('refs',['none','fork'])
+def test_capped_listing_never_restarts_the_log_or_picks_a_fork(monkeypatch,refs):
+    from price_lab import daily_delta_transport as t
+    rows=[] if refs=='none' else [metadata(),metadata(1,'c'*64)]
+    monkeypatch.setattr(t,'_api',capped_catalog(rows,[r['tag_name'] for r in rows],[]))
+    with pytest.raises(ValueError):t.newest_package()
+
+
+def test_other_listing_failures_are_not_treated_as_the_cap(monkeypatch):
+    from price_lab import daily_delta_transport as t
+    def api(method,path,**kwargs):raise RuntimeError('Daily package API failed: HTTP 422')
+    monkeypatch.setattr(t,'_api',api)
+    with pytest.raises(RuntimeError,match='HTTP 422'):t.newest_package()

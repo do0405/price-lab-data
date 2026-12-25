@@ -1,6 +1,8 @@
 name: US price identity checks
 on:
   push:
+    # Release tags also arrive as pushes, and path filters never apply to tags.
+    branches: [main]
     paths:
       - 'src/price_lab/**'
       - 'tests/test_cloud_daily_runtime.py'

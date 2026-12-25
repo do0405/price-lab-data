@@ -12,6 +12,12 @@ ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'src'))
 from price_lab.price_schedule import price_window
 MAX_COLLECTION_SECONDS=330*60
+# Every package carries the complete collection state (several MB). Closed
+# batches share one package until a bound is reached or the run ends.
+MAX_BUFFERED_RECORDS=100
+PUBLISH_SECONDS=600
+MAX_PACKAGE_RECORDS=256
+MAX_PACKAGE_BYTES=128*1024**2-8192
 
 
 def continuation_ready(state,now):
@@ -107,7 +113,7 @@ def run_pipeline(*,seconds=420,max_requests=100,max_batches=100,work_root=None,o
 
 
 def _produce(bootstrap,prior,work,key,end,clock,seconds,max_requests,max_batches,owner,*,state_transform=None,service_tick=None):
-    from price_lab.research_delta_codec import package_digest
+    from price_lab.research_delta_codec import _canonical,package_digest
     from price_lab.research_delta_transport import publish_package
     from price_lab.research_delta_collect import collect_batch,official_fetcher,extend_sessions
     from price_lab.research_quota import reserve_requests
@@ -129,8 +135,34 @@ def _produce(bootstrap,prior,work,key,end,clock,seconds,max_requests,max_batches
     def can_send():
         if owner is not None:owner.guard()
         return not price_window(clock())
-    for index in range(max_batches):
-        if price_window(clock()) or clock()>=end-timedelta(seconds=60):break
+    records=[];buffered_since=None;unpublished=False
+    def publish_buffer():
+        """Commit buffered records with the state that closed their last batch."""
+        nonlocal prior,records,buffered_since,unpublished
+        if not unpublished:return
+        unpublished=False  # An uncertain upload or head commit is never repeated.
+        payload=dict(schema='research-delta-v1',stream_id='kr-reference-evidence-v1',
+            sequence=prior['sequence']+1 if prior else 1,
+            previous_package_sha256=package_digest(prior) if prior else None,
+            bootstrap_anchor_sha256=bootstrap['anchor_sha256'],collected_at=clock().isoformat(),records=records,state=state)
+        publish_options={}
+        if owner is not None:
+            owner.guard(force=True)
+            publish_options['expected_head']=dict(sequence=prior['sequence'],package_sha256=package_digest(prior)) if prior else None
+        published=publish_package(payload,key=key,work_root=work,**publish_options)
+        if owner is not None:owner.commit_head(payload)
+        sent.append({'sequence':published['sequence'],'records':len(records),'package_sha256':published['package_sha256']})
+        prior=payload;records=[];buffered_since=None
+        print(json.dumps({'stage':'research_batch','status':status,**sent[-1],'cloud_database':False}),flush=True)
+    def fits(added,closing_state):
+        if len(records)+len(added)>MAX_PACKAGE_RECORDS:return False
+        held={_canonical(record['task']) for record in records}
+        if any(_canonical(record['task']) in held for record in added):return False
+        return len(_canonical(dict(records=records+added,state=closing_state)))<=MAX_PACKAGE_BYTES
+    def collect(index):
+        """Close one bounded batch into the buffer; True ends this run."""
+        nonlocal state,status,total_requests,yielded,records,buffered_since,unpublished
+        if price_window(clock()) or clock()>=end-timedelta(seconds=60):return True
         if owner is not None:
             owner.guard(force=True)
             if owner.role=='local':owner.prefer_local()
@@ -143,32 +175,33 @@ def _produce(bootstrap,prior,work,key,end,clock,seconds,max_requests,max_batches
             if value.get('quota_floor'):
                 last_floor=value['quota_floor'];initial.update(last_floor)
             return value
-        rid=f"{invocation}-{index}"
         result=collect_batch(copy.deepcopy(state),fetch=fetch,reserve=reserve,now=clock(),max_requests=max_requests,
-            reservation_id=rid,initial=initial,deadline=end-timedelta(seconds=60),clock=clock,
+            reservation_id=f"{invocation}-{index}",initial=initial,deadline=end-timedelta(seconds=60),clock=clock,
             can_send=can_send)
-        state=result['state'];status=result['status']
+        closing=result['state'];added=result['records'];status=result['status']
         total_requests+=sum(result['requests_by_provider'].values())
-        if last_floor:state['discovery']['quota_floor']=last_floor
-        records=result['records']
-        if not records and prior and state==prior['state']:break
-        payload=dict(schema='research-delta-v1',stream_id='kr-reference-evidence-v1',
-            sequence=prior['sequence']+1 if prior else 1,
-            previous_package_sha256=package_digest(prior) if prior else None,
-            bootstrap_anchor_sha256=bootstrap['anchor_sha256'],collected_at=clock().isoformat(),records=records,state=state)
-        publish_options={}
-        if owner is not None:
-            owner.guard(force=True)
-            publish_options['expected_head']=dict(sequence=prior['sequence'],package_sha256=package_digest(prior)) if prior else None
-        published=publish_package(payload,key=key,work_root=work,**publish_options)
-        if owner is not None:owner.commit_head(payload)
-        sent.append({'sequence':published['sequence'],'records':len(records),'package_sha256':published['package_sha256']})
-        prior=payload
+        if last_floor:closing['discovery']['quota_floor']=last_floor
+        if not added and prior and closing==(state if unpublished else prior['state']):return True
+        # The buffer still closes on its own state if this batch cannot join it.
+        if records and added and not fits(added,closing):publish_buffer()
+        records=records+added;state=closing;unpublished=True
+        if records and buffered_since is None:buffered_since=clock()
+        if records and (len(records)>=MAX_BUFFERED_RECORDS or
+                clock()>=buffered_since+timedelta(seconds=PUBLISH_SECONDS)):publish_buffer()
         if service_tick is not None:service_tick()
-        print(json.dumps({'stage':'research_batch','status':status,**sent[-1],'cloud_database':False}),flush=True)
         if owner is not None and owner.role=='cloud' and owner.should_yield():
-            yielded=True;status='YIELDED_TO_LOCAL';break
-        if status=='IDLE' or status.startswith('WAITING'):break
+            yielded=True;status='YIELDED_TO_LOCAL';return True
+        return status=='IDLE' or status.startswith('WAITING')
+    try:
+        for index in range(max_batches):
+            if collect(index):break
+    except Exception:
+        # Closed batches stay valid when a later one fails. A lost lease fails
+        # its guard here as well, so nothing is published without ownership.
+        try:publish_buffer()
+        except Exception:pass
+        raise
+    publish_buffer()
     return {'status':status,'batches':len(sent),'published':sent,'cloud_database':False,
         'source_requests':total_requests,'continue_ready':not yielded and total_requests>0 and continuation_ready(state,clock()),
         'collector_role':owner.role if owner is not None else 'legacy-test'}
