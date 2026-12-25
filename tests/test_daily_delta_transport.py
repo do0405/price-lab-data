@@ -160,7 +160,7 @@ def test_local_asset_download_changes_route_after_two_gateway_failures(monkeypat
         status=504 if url==asset_url else 200
         return nullcontext(SimpleNamespace(status_code=status,url=url,iter_content=lambda _: [payload]))
     monkeypatch.setattr(transport.requests,'get',get)
-    monkeypatch.setattr(transport.time,'sleep',lambda _:None)
+    monkeypatch.setattr('time.sleep',lambda _:None)
     assert transport.download_package(release,tmp_path,asset_api=True).read_bytes()==payload
     assert calls==[asset_url,asset_url,browser_url]
 
@@ -510,3 +510,95 @@ def test_other_listing_failures_are_not_treated_as_the_cap(monkeypatch):
     def api(method,path,**kwargs):raise RuntimeError('Daily package API failed: HTTP 422')
     monkeypatch.setattr(t,'_api',api)
     with pytest.raises(RuntimeError,match='HTTP 422'):t.newest_package()
+
+
+class ReleaseServer:
+    """Minimal release API whose final publication requests can fail."""
+    def __init__(self,transport,outcomes,*,replace_asset=False):
+        self.transport=transport;self.outcomes=list(outcomes);self.replace_asset=replace_asset
+        self.remote=None;self.final_requests=0;self.confirmations=0
+
+    def request(self,method,url,*,json=None,data=None,**_):
+        import requests
+        path=url.split('/repos/do0405/price-lab-data',1)[1]
+        if method=='GET' and path=='/releases/5':
+            self.confirmations+=1
+            return self.reply(200,self.remote)
+        if method=='GET':return self.reply(404 if path.startswith('/releases/tags/') else 200,[])
+        if method=='POST' and path=='/releases':
+            self.remote=dict(json,id=5,assets=[],html_url='https://github.com/do0405/price-lab-data/releases/tag/'+json['tag_name'],
+                upload_url='https://uploads.github.com/repos/do0405/price-lab-data/releases/5/assets{?name}')
+            return self.reply(201,self.remote)
+        if method=='POST':
+            asset=dict(id=10,name=self.transport.ASSET,size=len(data.read()),browser_download_url=
+                'https://github.com/do0405/price-lab-data/releases/download/'+self.remote['tag_name']+'/'+self.transport.ASSET)
+            self.remote['assets']=[asset]
+            return self.reply(201,asset)
+        assert method=='PATCH' and path=='/releases/5'
+        if json.get('draft') is not False:
+            self.remote.update(json);return self.reply(200,self.remote)
+        self.final_requests+=1
+        failure,applied=self.outcomes.pop(0) if self.outcomes else (None,True)
+        if applied:self.remote.update(json)
+        if self.replace_asset:self.remote['assets'][0]['id']=11
+        if failure=='timeout':raise requests.ReadTimeout('private detail')
+        if failure=='dropped':raise requests.ConnectionError('private detail')
+        return self.reply(failure or 200,self.remote)
+
+    @staticmethod
+    def reply(status,value):
+        from types import SimpleNamespace
+        import copy
+        return SimpleNamespace(status_code=status,content=b'x',headers={},json=lambda:copy.deepcopy(value))
+
+
+def publish_through(monkeypatch,tmp_path,stream,outcomes,**options):
+    import importlib
+    transport=importlib.import_module(f'price_lab.{stream}_delta_transport')
+    value=importlib.import_module(f'test_{stream}_delta_codec').payload()
+    value.update(sequence=1,previous_package_sha256=None)
+    server=ReleaseServer(transport,outcomes,**options)
+    monkeypatch.setattr(transport.requests,'request',server.request)
+    monkeypatch.setattr('time.sleep',lambda _:None)
+    return server,lambda:transport.publish_package(value,key=b'x'*32,token='fake-token',work_root=tmp_path)
+
+
+@pytest.mark.parametrize('stream',['daily','research'])
+@pytest.mark.parametrize('failure',['timeout','dropped',502])
+def test_finalization_accepts_a_release_published_before_the_response_was_lost(monkeypatch,tmp_path,stream,failure):
+    server,publish=publish_through(monkeypatch,tmp_path,stream,[(failure,True)])
+    result=publish()
+    assert result['unchanged'] is False and server.remote['draft'] is False
+    assert (server.final_requests,server.confirmations)==(1,1)
+
+
+@pytest.mark.parametrize('stream',['daily','research'])
+@pytest.mark.parametrize('failure',['timeout','dropped',429,500,502,503,504])
+def test_finalization_retries_after_confirming_the_release_is_still_a_draft(monkeypatch,tmp_path,stream,failure):
+    server,publish=publish_through(monkeypatch,tmp_path,stream,[(failure,False),(failure,False)])
+    publish()
+    assert server.remote['draft'] is False and json.loads(server.remote['body'])['ready'] is True
+    assert server.remote['make_latest']==('true' if stream=='daily' else 'false')
+    assert (server.final_requests,server.confirmations)==(3,2)
+
+
+@pytest.mark.parametrize('stream',['daily','research'])
+def test_finalization_stops_after_three_unpublished_attempts(monkeypatch,tmp_path,stream):
+    server,publish=publish_through(monkeypatch,tmp_path,stream,[(503,False)]*3)
+    with pytest.raises(RuntimeError,match='HTTP 503'):publish()
+    assert server.final_requests==3
+    assert server.remote['draft'] is True and json.loads(server.remote['body'])['ready'] is False
+
+
+@pytest.mark.parametrize('stream',['daily','research'])
+def test_finalization_does_not_retry_a_permanent_rejection(monkeypatch,tmp_path,stream):
+    server,publish=publish_through(monkeypatch,tmp_path,stream,[(422,False)])
+    with pytest.raises(RuntimeError,match='HTTP 422'):publish()
+    assert (server.final_requests,server.confirmations)==(1,0)
+
+
+@pytest.mark.parametrize('stream',['daily','research'])
+def test_finalization_rejects_a_release_whose_asset_changed(monkeypatch,tmp_path,stream):
+    server,publish=publish_through(monkeypatch,tmp_path,stream,[('timeout',True)],replace_asset=True)
+    with pytest.raises(ValueError,match='changed during finalization'):publish()
+    assert server.final_requests==1

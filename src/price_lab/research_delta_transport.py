@@ -8,18 +8,17 @@ from collections import deque
 from itertools import chain
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-import json
 import os
 from pathlib import Path
 import re
 import tempfile
-import time
 from urllib.parse import urlsplit
 
 import requests
 from .daily_delta_transport import (
-    PackageDownloadHTTPError, _IncompleteDiscovery, _confirm_catalog, _package_tag,
-    _package_metadata, _list_catalog, _newest_catalog, _download_package, _release_page,
+    PackageAPIHTTPError, PackageAPITransportError, PackageDownloadHTTPError, _IncompleteDiscovery,
+    _confirm_catalog, _package_tag, _package_metadata, _list_catalog, _newest_catalog,
+    _download_package, _publish_package, _release_page,
 )
 
 REPOSITORY='do0405/price-lab-data'
@@ -45,14 +44,9 @@ def package_tag(sequence,digest):
     return _package_tag(sequence,digest,kind='research')
 
 
-class ResearchAPIHTTPError(RuntimeError):
+class ResearchAPIHTTPError(PackageAPIHTTPError):
     def __init__(self, status_code):
-        self.status_code = status_code
-        super().__init__(f'Research package API failed: HTTP {status_code}')
-
-
-class ResearchAPITimeout(RuntimeError):
-    pass
+        super().__init__(status_code, kind='Research')
 
 
 def _api(method,path,*,token=None,payload=None,stream=None):
@@ -68,10 +62,8 @@ def _api(method,path,*,token=None,payload=None,stream=None):
         response=requests.request(method,url,headers=headers,
             json=payload if stream is None else None,data=stream,
             timeout=(20,180),allow_redirects=False)
-    except requests.Timeout:
-        raise ResearchAPITimeout('Research package API timed out') from None
     except requests.RequestException:
-        raise RuntimeError('Research package API transport failed') from None
+        raise PackageAPITransportError('Research package API transport failed') from None
     if response.status_code not in (200,201,204):
         raise ResearchAPIHTTPError(response.status_code)
     try:return response.json() if response.content else {}
@@ -298,89 +290,21 @@ def remove_prepared_packages(prepared):
     return removed
 
 
-def _finalize_release(release, uploaded, body, *, token):
-    path = '/releases/' + str(release['id'])
-    tag = release['tag_name']
-    update = dict(tag_name=tag, name=tag, target_commitish='main',
-                  body=json.dumps(body, separators=(',', ':')), draft=False, make_latest='false')
-    draft_body = json.dumps({**body, 'ready': False}, separators=(',', ':'))
-    for delay in (2, 5, None):
-        try:
-            return _api('PATCH', path, token=token, payload=update)
-        except (ResearchAPIHTTPError, ResearchAPITimeout) as exc:
-            if isinstance(exc, ResearchAPIHTTPError) and exc.status_code not in (429, 500, 502, 503, 504):
-                raise
-            if delay is not None:
-                time.sleep(delay)
-            current = _api('GET', path, token=token)
-            assets = current.get('assets', [])
-            if (current.get('id') != release['id'] or current.get('tag_name') != tag
-                    or len(assets) != 1
-                    or any(assets[0].get(field) != uploaded[field] for field in ('id', 'name', 'size'))):
-                raise ValueError('Research release changed during finalization') from None
-            if current.get('draft') is False and package_metadata(current) == body:
-                return current
-            if current.get('draft') is not True or current.get('body') != draft_body:
-                raise ValueError('Research draft changed during finalization') from None
-            if delay is None:
-                raise
-
-
 def publish_package(payload,*,key=None,token=None,work_root=None,expected_head=UNSET):
     from .research_delta_codec import package_digest,seal_package
     digest=package_digest(payload)
     if expected_head is not UNSET:
-        parent=_canonical_head(expected_head)
-        if (payload['sequence']!=(parent['sequence']+1 if parent else 1) or
-                payload.get('previous_package_sha256')!=(parent['package_sha256'] if parent else None)):
+        head=_canonical_head(expected_head)
+        if (payload['sequence']!=(head['sequence']+1 if head else 1) or
+                payload.get('previous_package_sha256')!=(head['package_sha256'] if head else None)):
             raise ValueError('Research package does not extend the canonical head')
-    tag=package_tag(payload['sequence'],digest)
-    try:old=_api('GET','/releases/tags/'+tag,token=token)
-    except RuntimeError as exc:
-        if 'HTTP 404' not in str(exc):raise
-        old=None
-    if old and not old.get('draft'):
-        meta=package_metadata(old)
-        if meta['package_sha256']!=digest:raise ValueError('Immutable research package collision')
-        return {'release_url':old['html_url'],'tag':tag,'unchanged':True,'sequence':payload['sequence'],'package_sha256':digest}
-    latest=newest_package(token=token) if expected_head is UNSET else None
-    parent=package_metadata(latest) if latest else (expected_head if expected_head is not UNSET else None)
-    if (payload['sequence']!=(parent['sequence']+1 if parent else 1) or
-            payload.get('previous_package_sha256')!=(parent['package_sha256'] if parent else None)):
-        conflict=ValueError('Research log advanced; collect again from the authenticated latest state')
-        conflict.publication_conflict=dict(package_sequence=payload['sequence'],
-            expected_parent_sequence=payload['sequence']-1,
-            discovered_head_sequence=parent['sequence'] if parent else None,
-            predecessor_matches=payload.get('previous_package_sha256')==(parent['package_sha256'] if parent else None))
-        raise conflict
-    Path(work_root or tempfile.gettempdir()).mkdir(parents=True,exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix='research-publish-',dir=work_root) as temporary:
-        path=Path(temporary)/ASSET;sealed=seal_package(payload,path,key=key or os.environ.get('PRICE_DATA_KEY'))
-        body=dict(purpose=PURPOSE,schema_version=1,ready=False,stream_id='kr-reference-evidence-v1',
-            sequence=payload['sequence'],package_sha256=digest,
-            previous_package_sha256=payload.get('previous_package_sha256'),
-            ciphertext_sha256=sealed['ciphertext_sha256'])
-        if old:
-            if old.get('tag_name')!=tag:raise ValueError('Research draft identity mismatch')
-            for asset in old.get('assets',[]):_api('DELETE','/releases/assets/'+str(asset['id']),token=token)
-            release=old
-        else:
-            release=_api('POST','/releases',token=token,payload=dict(tag_name=tag,name=tag,
-                target_commitish='main',draft=True,prerelease=False,body=json.dumps(body,separators=(',',':'))))
-        if not release.get('draft') or release.get('tag_name')!=tag:raise ValueError('Research draft identity mismatch')
-        common=dict(tag_name=tag,name=tag,target_commitish='main')
-        _api('PATCH','/releases/'+str(release['id']),token=token,
-            payload={**common,'body':json.dumps(body,separators=(',',':'))})
-        with path.open('rb') as stream:
-            uploaded=_api('POST',release['upload_url'].split('{')[0]+'?name='+ASSET,token=token,stream=stream)
-        if uploaded.get('name')!=ASSET or uploaded.get('size')!=path.stat().st_size:
-            raise ValueError('Research package upload receipt mismatch')
-        body['ready']=True
-        published=_finalize_release(release,uploaded,body,token=token)
-        meta=package_metadata(published)
-        if meta['package_sha256']!=digest:raise ValueError('Published research package identity mismatch')
-    return {'release_url':published['html_url'],'tag':tag,'unchanged':False,
-        'sequence':payload['sequence'],'package_sha256':digest,'ciphertext_bytes':uploaded['size']}
+    def parent():
+        if expected_head is not UNSET:return head
+        latest=newest_package(token=token)
+        return package_metadata(latest) if latest else None
+    return _publish_package(payload,kind='research',purpose=PURPOSE,stream_id='kr-reference-evidence-v1',
+        asset_name=ASSET,digest=digest,seal=seal_package,tag=package_tag,api=_api,metadata=package_metadata,
+        parent=parent,make_latest='false',key=key,token=token,work_root=work_root)
 
 
 def pull_latest(root,*,key=None,max_packages=1,max_bytes=None,token=None,progress=None,before_apply=None):

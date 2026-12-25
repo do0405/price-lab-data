@@ -35,6 +35,16 @@ class PackageDownloadHTTPError(RuntimeError):
         self.status_code = status_code
 
 
+class PackageAPIHTTPError(RuntimeError):
+    def __init__(self, status_code, *, kind='Daily'):
+        self.status_code = status_code
+        super().__init__(f'{kind} package API failed: HTTP {status_code}')
+
+
+class PackageAPITransportError(RuntimeError):
+    """No response arrived, so the request may or may not have been applied."""
+
+
 class _IncompleteDiscovery(ValueError):
     def __init__(self,message,*,empty_catalog=False):
         super().__init__(message)
@@ -284,9 +294,9 @@ def _api(method,path,*,token=None,payload=None,stream=None,revalidate=False,incl
             json=payload if stream is None else None,data=stream,
             timeout=(20,180),allow_redirects=False)
     except requests.RequestException:
-        raise RuntimeError('Daily package API transport failed') from None
+        raise PackageAPITransportError('Daily package API transport failed') from None
     if response.status_code not in (200,201,204):
-        raise RuntimeError(f'Daily package API failed: HTTP {response.status_code}')
+        raise PackageAPIHTTPError(response.status_code)
     try:result=response.json() if response.content else {}
     except (ValueError,TypeError):raise ValueError('Invalid daily package API response') from None
     return (result,response.headers.get('Date')) if include_date else result
@@ -344,57 +354,95 @@ def _open_download(release,path,*,key):
     return payload
 
 
-def publish_package(payload,*,key=None,token=None,work_root=None):
-    from .daily_delta_codec import package_digest,seal_package
-    digest=package_digest(payload)
-    tag=package_tag(payload['sequence'],digest)
-    try:old=_api('GET','/releases/tags/'+tag,token=token)
+def _finalize_release(release, uploaded, body, *, kind, api, metadata, make_latest, token):
+    """Publish an uploaded draft; confirm its state before repeating a lost request."""
+    path = '/releases/' + str(release['id'])
+    tag = release['tag_name']
+    update = dict(tag_name=tag, name=tag, target_commitish='main',
+                  body=json.dumps(body, separators=(',', ':')), draft=False, make_latest=make_latest)
+    draft_body = json.dumps({**body, 'ready': False}, separators=(',', ':'))
+    for delay in (2, 5, None):
+        try:
+            return api('PATCH', path, token=token, payload=update)
+        except (PackageAPIHTTPError, PackageAPITransportError) as exc:
+            if isinstance(exc, PackageAPIHTTPError) and exc.status_code not in (429, 500, 502, 503, 504):
+                raise
+            if delay is not None:
+                time.sleep(delay)
+            current = api('GET', path, token=token)
+            assets = current.get('assets', [])
+            if (current.get('id') != release['id'] or current.get('tag_name') != tag
+                    or len(assets) != 1
+                    or any(assets[0].get(field) != uploaded[field] for field in ('id', 'name', 'size'))):
+                raise ValueError(f'{kind.capitalize()} release changed during finalization') from None
+            if current.get('draft') is False and metadata(current) == body:
+                return current
+            if current.get('draft') is not True or current.get('body') != draft_body:
+                raise ValueError(f'{kind.capitalize()} draft changed during finalization') from None
+            if delay is None:
+                raise
+
+
+def _publish_package(payload,*,kind,purpose,stream_id,asset_name,digest,seal,tag,api,metadata,parent,make_latest,
+                     key,token,work_root):
+    """Upload one immutable package as a draft, then publish it."""
+    label=kind.capitalize()
+    tag=tag(payload['sequence'],digest)
+    try:old=api('GET','/releases/tags/'+tag,token=token)
     except RuntimeError as exc:
         if 'HTTP 404' not in str(exc):raise
         old=None
     if old and not old.get('draft'):
-        meta=package_metadata(old)
-        if meta['package_sha256']!=digest:raise ValueError('Immutable daily package collision')
+        meta=metadata(old)
+        if meta['package_sha256']!=digest:raise ValueError(f'Immutable {kind} package collision')
         return {'release_url':old['html_url'],'tag':tag,'unchanged':True,'sequence':payload['sequence'],'package_sha256':digest}
-    latest=newest_package(token=token)
-    parent=package_metadata(latest) if latest else None
-    if (payload['sequence']!=(parent['sequence']+1 if parent else 1) or
-            payload.get('previous_package_sha256')!=(parent['package_sha256'] if parent else None)):
-        conflict=ValueError('Daily log advanced; collect again from the authenticated latest state')
+    head=parent()
+    if (payload['sequence']!=(head['sequence']+1 if head else 1) or
+            payload.get('previous_package_sha256')!=(head['package_sha256'] if head else None)):
+        conflict=ValueError(f'{label} log advanced; collect again from the authenticated latest state')
         conflict.publication_conflict=dict(package_sequence=payload['sequence'],
             expected_parent_sequence=payload['sequence']-1,
-            discovered_head_sequence=parent['sequence'] if parent else None,
-            predecessor_matches=payload.get('previous_package_sha256')==(parent['package_sha256'] if parent else None))
+            discovered_head_sequence=head['sequence'] if head else None,
+            predecessor_matches=payload.get('previous_package_sha256')==(head['package_sha256'] if head else None))
         raise conflict
     Path(work_root or tempfile.gettempdir()).mkdir(parents=True,exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix='daily-publish-',dir=work_root) as temporary:
-        path=Path(temporary)/ASSET;sealed=seal_package(payload,path,key=key or os.environ.get('PRICE_DATA_KEY'))
-        body=dict(purpose=PURPOSE,schema_version=1,ready=False,stream_id='price-daily-v1',
+    with tempfile.TemporaryDirectory(prefix=kind+'-publish-',dir=work_root) as temporary:
+        path=Path(temporary)/asset_name;sealed=seal(payload,path,key=key or os.environ.get('PRICE_DATA_KEY'))
+        body=dict(purpose=purpose,schema_version=1,ready=False,stream_id=stream_id,
             sequence=payload['sequence'],package_sha256=digest,
             previous_package_sha256=payload.get('previous_package_sha256'),
             ciphertext_sha256=sealed['ciphertext_sha256'])
         if old:
-            if old.get('tag_name')!=tag:raise ValueError('Daily draft identity mismatch')
-            for asset in old.get('assets',[]):_api('DELETE','/releases/assets/'+str(asset['id']),token=token)
+            if old.get('tag_name')!=tag:raise ValueError(f'{label} draft identity mismatch')
+            for asset in old.get('assets',[]):api('DELETE','/releases/assets/'+str(asset['id']),token=token)
             release=old
         else:
-            release=_api('POST','/releases',token=token,payload=dict(tag_name=tag,name=tag,
+            release=api('POST','/releases',token=token,payload=dict(tag_name=tag,name=tag,
                 target_commitish='main',draft=True,prerelease=False,body=json.dumps(body,separators=(',',':'))))
-        if not release.get('draft') or release.get('tag_name')!=tag:raise ValueError('Daily draft identity mismatch')
-        common=dict(tag_name=tag,name=tag,target_commitish='main')
-        _api('PATCH','/releases/'+str(release['id']),token=token,
-            payload={**common,'body':json.dumps(body,separators=(',',':'))})
+        if not release.get('draft') or release.get('tag_name')!=tag:raise ValueError(f'{label} draft identity mismatch')
+        api('PATCH','/releases/'+str(release['id']),token=token,payload=dict(tag_name=tag,name=tag,
+            target_commitish='main',body=json.dumps(body,separators=(',',':'))))
         with path.open('rb') as stream:
-            uploaded=_api('POST',release['upload_url'].split('{')[0]+'?name='+ASSET,token=token,stream=stream)
-        if uploaded.get('name')!=ASSET or uploaded.get('size')!=path.stat().st_size:
-            raise ValueError('Daily package upload receipt mismatch')
+            uploaded=api('POST',release['upload_url'].split('{')[0]+'?name='+asset_name,token=token,stream=stream)
+        if uploaded.get('name')!=asset_name or uploaded.get('size')!=path.stat().st_size:
+            raise ValueError(f'{label} package upload receipt mismatch')
         body['ready']=True
-        published=_api('PATCH','/releases/'+str(release['id']),token=token,payload={**common,
-            'body':json.dumps(body,separators=(',',':')),'draft':False,'make_latest':'true'})
-        meta=package_metadata(published)
-        if meta['package_sha256']!=digest:raise ValueError('Published daily package identity mismatch')
+        published=_finalize_release(release,uploaded,body,kind=kind,api=api,metadata=metadata,
+            make_latest=make_latest,token=token)
+        meta=metadata(published)
+        if meta['package_sha256']!=digest:raise ValueError(f'Published {kind} package identity mismatch')
     return {'release_url':published['html_url'],'tag':tag,'unchanged':False,
         'sequence':payload['sequence'],'package_sha256':digest,'ciphertext_bytes':uploaded['size']}
+
+
+def publish_package(payload,*,key=None,token=None,work_root=None):
+    from .daily_delta_codec import package_digest,seal_package
+    def parent():
+        latest=newest_package(token=token)
+        return package_metadata(latest) if latest else None
+    return _publish_package(payload,kind='daily',purpose=PURPOSE,stream_id='price-daily-v1',asset_name=ASSET,
+        digest=package_digest(payload),seal=seal_package,tag=package_tag,api=_api,metadata=package_metadata,
+        parent=parent,make_latest='true',key=key,token=token,work_root=work_root)
 
 
 def _retained_downloads(home, releases):
