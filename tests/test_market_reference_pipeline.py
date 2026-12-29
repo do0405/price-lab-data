@@ -59,6 +59,31 @@ def test_reference_download_authenticates_once_and_cached_reads_still_verify(tmp
     assert not (another/(p.tag(head)+'.pldelta')).exists()
 
 
+def test_fresh_issuers_are_collected_without_resetting_old_scan():
+    state=p.initial_state('2026-11-23')
+    b=bootstrap()
+    b['ciks']=['0000000001','0000000002']
+    state['cursors'].update(sec=1,issuer_additions=['0000000003'])
+    def body(ids):
+        return json.dumps(dict(fields=['cik','name','ticker','exchange'],
+                               data=[[n,'Firm','X'+str(n),'NYSE'] for n in ids])).encode()
+    p._observe_issuers(state,b,body([1,3,4,4]))
+    assert state['cursors']['issuer_first']==['0000000003','0000000004']
+    assert state['cursors']['sec']==1
+    p.plan(state,b,NOW)
+    for kind in ('SEC_SUBMISSIONS','SEC_FACTS'):
+        item=s.task(kind,'0000000003')
+        assert state['pending'].count(item)==1
+        state['checked'][s.digest(item)]={'status':'COLLECTED','checked_at':NOW.isoformat()}
+        state['pending'].remove(item)
+    p._observe_issuers(state,b,body([4,5]))
+    p.plan(state,b,NOW)
+    assert state['cursors']['issuer_additions']==['0000000003','0000000001','0000000004','0000000005']
+    assert state['cursors']['issuer_first']==['0000000004','0000000005']
+    assert s.task('SEC_FACTS','0000000004') in state['pending']
+    with pytest.raises(ValueError):p._observe_issuers(state,b,body([0]))
+
+
 def test_krx_membership_backfill_targets_missing_month_ends_with_bounded_pending():
     state=p.initial_state('2026-11-23');b=bootstrap()
     b['kr_sessions']=['2026-08-28','2026-08-31','2026-09-30','2026-10-30','2026-11-20','2026-11-23']
