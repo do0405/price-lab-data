@@ -39,7 +39,7 @@ def test_daily_crypto_collection_excludes_retired_pairs_from_fresh_and_seed_asse
     retired=['ETH/BTC','BTC/BTC','BTC/USDT']
     values=[dict(symbol=s,status='active') for s in ['ETH/USDT',*retired]]
     bar=dict(t='2024-01-01T00:00:00Z',o=10.,h=11.,l=9.,c=10.,v=3.,vw=10.)
-    session=Session([Response(values),Response(dict(bars={'BTC/USD':[bar]}))])
+    session=Session([Response(values),Response(dict(bars={'BTC/USD':[bar]},next_page_token=None))])
     alpaca=p.AlpacaProvider('key','secret',client=p.HttpClient(session,min_interval=0))
     assert alpaca.fetch_assets('crypto').symbol.tolist()==['ETH/USDT']
     seed=pd.DataFrame({'market':'crypto','symbol':['BTC/USD',*retired]})
@@ -89,6 +89,18 @@ def test_alpaca_raw_paging_and_repeated_token_fail_closed():
     assert s.calls[0][2]['params']['adjustment']=='raw'
 
 
+@pytest.mark.parametrize('field',['trades','bars','corporate_actions'])
+@pytest.mark.parametrize('tail',[{}, {'next_page_token':False}, {'next_page_token':0},
+                                 {'next_page_token':' '},{'next_page_token':'x'},{'next_page_token':[]}])
+def test_truncated_page_is_rejected_before_bounded_reader_can_stop(field,tail):
+    p=module()
+    session=Session([Response({field:{},'next_page_token':'x'}),Response({field:{},**tail})])
+    provider=p.AlpacaProvider('fake','fake',client=p.HttpClient(session,min_interval=0))
+    pages=provider._pages('/v2/stocks/'+field,{},field,include_response=True)
+    assert next(pages)['next_page_token']=='x'
+    with pytest.raises(p.ProviderError,match='token'):next(pages)
+
+
 def test_alpaca_trade_gap_retains_paging_and_uses_ny_session_boundaries():
     p=module();session=Session([Response({'trades':{'A':[]},'next_page_token':'next'}),
         Response({'trades':{'A':[]},'next_page_token':None})])
@@ -106,8 +118,8 @@ def test_daily_us_provider_reconciles_historical_empty_and_active_trade_gap():
         for s in ('A','B','C','QQQ','SPY')]
     bar=dict(t='2026-12-14T05:00:00Z',o=10,h=12,l=9,c=11,v=100,vw=10.5)
     values={s:[bar] for s in ('A','QQQ','SPY')}
-    session=Session([Response(active),Response(dict(bars=values)),Response(dict(corporate_actions={})),
-        Response(dict(bars=values)),Response(dict(trades={},next_page_token=None))])
+    session=Session([Response(active),Response(dict(bars=values,next_page_token=None)),Response(dict(corporate_actions={},next_page_token=None)),
+        Response(dict(bars=values,next_page_token=None)),Response(dict(trades={},next_page_token=None))])
     alpaca=p.AlpacaProvider('fake','fake',client=p.HttpClient(session,min_interval=0))
     seed=pd.DataFrame([dict(market='us',symbol='OLD',name='OLD',exchange='NASDAQ')])
     batch=p.Providers(alpaca=alpaca,krx=object(),kis=object()).fetch_market_part('us',[pd.Timestamp('2026-12-14')],seed)
@@ -164,8 +176,8 @@ def test_composed_us_provider_retains_all_pairs_and_raw_query_provenance():
     assets=[dict(symbol=s,name=s,exchange='NASDAQ',status='active') for s in symbols]
     raw={'t':'2024-01-02T05:00:00Z','o':20,'h':24,'l':18,'c':22,'v':100,'vw':21}
     split={**raw,'o':10,'h':12,'l':9,'c':11,'v':200,'vw':10.5}
-    session=Session([Response(assets),Response({'bars':{s:[raw] for s in symbols}}),
-        Response({'corporate_actions':{}}),Response({'bars':{s:[split] for s in symbols}})])
+    session=Session([Response(assets),Response({'bars':{s:[raw] for s in symbols},'next_page_token':None}),
+        Response({'corporate_actions':{},'next_page_token':None}),Response({'bars':{s:[split] for s in symbols},'next_page_token':None})])
     alpaca=p.AlpacaProvider('fake','fake',client=p.HttpClient(session,min_interval=0))
     batch=p.Providers(alpaca=alpaca,krx=object(),kis=object()).fetch_market_part('us',[pd.Timestamp('2024-01-02')],pd.DataFrame(columns=['market','symbol']))
     observations=batch.provenance['validation_observations']

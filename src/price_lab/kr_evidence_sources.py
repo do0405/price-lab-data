@@ -181,7 +181,8 @@ def _merger_rows(payload,task,metadata):
             ratio_direction='UNVERIFIED',listing_date_observed=optional_date(record.get('list_dt')),
             odd_lot_payment_date=optional_date(record.get('odd_amt_pay_dt')),payment_date=None,
             cash_per_raw_share=None,exchange_ratio=None,settlement_status='UNKNOWN',publication_precision='UNKNOWN'))
-    truncated=len(records)>=100 or metadata.get('tr_cont')=='M' or payload.get('tr_cont')=='M' or bool(payload.get('cts'))
+    truncated=(len(records)>=100 or any(str(x.get('tr_cont','')).strip() in ('F','M')
+               for x in (metadata,payload)) or bool(str(payload.get('cts') or '').strip()))
     return result,bool(truncated)
 
 

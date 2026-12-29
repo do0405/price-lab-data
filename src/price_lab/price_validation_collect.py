@@ -24,12 +24,32 @@ def _number(value):
     return number if math.isfinite(number) and number>=0 else None
 
 
+def checked_page_token(payload, seen):
+    """Only an explicit null closes a successful market data response."""
+    if not isinstance(payload,dict) or 'next_page_token' not in payload:
+        raise ValueError('Missing Alpaca page token')
+    token=payload['next_page_token']
+    if token is not None:
+        if not isinstance(token,str) or not token.strip() or token in seen:
+            raise ValueError('Repeated or invalid page token')
+        seen.add(token)
+    return token
+
+
 def _trade_gap_statuses(proof,symbols,days):
     requested=set(symbols)
     observed={symbol:{day:[] for day in days} for symbol in symbols}
-    if (proof.get('complete') is not True or not isinstance(proof.get('pages'),list) or not proof['pages']
-            or proof['pages'][-1].get('next_page_token') not in (None,'')):
-        return {symbol:{day:'UNCONFIRMED' for day in days} for symbol in symbols}
+    pages=proof.get('pages')
+    unconfirmed={symbol:{day:'UNCONFIRMED' for day in days} for symbol in symbols}
+    if proof.get('complete') is not True or not isinstance(pages,list) or not pages:
+        return unconfirmed
+    seen=set()
+    try:
+        for i,page in enumerate(pages):
+            if (checked_page_token(page,seen) is None)!=(i==len(pages)-1):
+                return unconfirmed
+    except ValueError:
+        return unconfirmed
     for page in proof['pages']:
         records=page.get('trades')
         if not isinstance(records,dict) or set(records)-requested:

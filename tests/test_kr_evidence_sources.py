@@ -48,3 +48,12 @@ def test_source_task_allowlist_rejects_destination_auth_and_nonofficial_urls():
     for changed in ({**valid,'headers':{'AUTH_KEY':'forbidden'}},{**valid,'url':'https://elsewhere.example/file'},
                     {**valid,'requested_date':'2024-01-16'},{**valid,'path':'x.duckdb'}):
         with pytest.raises(ValueError):s.validate_task(changed)
+
+
+def test_even_empty_continuation_page_cannot_resolve_a_merger():
+    from price_lab.kr_evidence_sources import _merger_rows
+    body={'rt_cd':'0','output1':[]}
+    for marker in ('M',' F '):
+        assert _merger_rows(body,{},dict(tr_cont=marker))==([],True)
+        assert _merger_rows(dict(body,tr_cont=marker),{},{})==([],True)
+    assert _merger_rows(body,{},dict(tr_cont='D'))==([],False)

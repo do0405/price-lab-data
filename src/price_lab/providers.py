@@ -129,6 +129,13 @@ class HttpClient:
                 self.raw_dir.mkdir(parents=True,exist_ok=True)
                 name=_revision({'endpoint':url,'params':params or {},'at':time.time_ns()})
                 with gzip.open(self.raw_dir/(name+'.json.gz'),'wt',encoding='utf-8') as stream:stream.write(_canonical(payload))
+            # Retain the exact response body above. Surface continuation signalled
+            # only in the KIS response header to the bounded daily readers.
+            if (endpoint.hostname=='openapi.koreainvestment.com' and isinstance(payload,dict)
+                    and ('/ksdinfo/' in endpoint.path or endpoint.path.endswith('/inquire-daily-itemchartprice'))):
+                marker=str(response.headers.get('tr_cont','')).strip()
+                if marker in ('M','F'):
+                    return {**payload,'tr_cont':marker}
             return payload
         raise ProviderError('Provider retry exhausted')
 
@@ -240,16 +247,18 @@ class AlpacaProvider:
         frame=pd.DataFrame(rows);self._asset_cache[market]=frame
         return frame.copy()
     def _pages(self,path,params,field,*,include_response=False):
+        from .price_validation_collect import checked_page_token
         token=None;seen=set()
         for _ in range(100000):
             query={**params,**({'page_token':token} if token else {})}
             payload=self.client.request_json('GET','https://data.alpaca.markets'+path,headers=self._headers(),params=query)
-            if field not in payload:raise ProviderError('Missing Alpaca '+field)
+            if not isinstance(payload,dict) or not isinstance(payload.get(field),dict):
+                raise ProviderError('Missing or malformed Alpaca '+field)
+            # Even a bounded consumer may stop at yield. Validate first.
+            try:token=checked_page_token(payload,seen)
+            except ValueError as exc:raise ProviderError(str(exc)) from None
             yield payload if include_response else payload[field]
-            token=payload.get('next_page_token')
-            if not token:return
-            if not isinstance(token,str) or token in seen:raise ProviderError('Repeated or invalid page token')
-            seen.add(token)
+            if token is None:return
         raise ProviderError('Alpaca page limit exceeded')
     def fetch_bars(self,market,symbols,sessions,*,batch_size=100,adjustment='raw',asof=None):
         if market not in ('us','crypto') or not sessions:raise ProviderError('Invalid Alpaca bar request')
@@ -380,10 +389,17 @@ def _kis_shared_policy(client):
     return kis_request_policy if kis_request_policy.active(getattr(client,'session',None)) else None
 
 
+def _kis_more(value):
+    return str(value.get('tr_cont','')).strip() in ('M','F') or bool(str(value.get('cts') or '').strip())
+
+
 def kis_raw_chart(kis,symbol,start,end):
-    return kis._get('/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice','FHKST03010100',{
+    value=kis._get('/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice','FHKST03010100',{
         'FID_COND_MRKT_DIV_CODE':'J','FID_INPUT_ISCD':symbol,'FID_INPUT_DATE_1':start.strftime('%Y%m%d'),
         'FID_INPUT_DATE_2':end.strftime('%Y%m%d'),'FID_PERIOD_DIV_CODE':'D','FID_ORG_ADJ_PRC':'1'})
+    if _kis_more(value):
+        raise ProviderError('KIS raw chart may be truncated')
+    return value
 
 
 def kis_raw_bar(record,symbol,day,source):
@@ -483,7 +499,7 @@ class KisProvider:
             if not isinstance(records,list):raise ProviderError('KSD actions shape invalid')
             for r in records:
                 if not a.strftime('%Y%m%d')<=str(r.get('record_date',''))<=b.strftime('%Y%m%d'):raise ProviderError('KSD date boundary mismatch')
-            if len(records)>=100 or value.get('tr_cont')=='M' or value.get('cts'):
+            if len(records)>=100 or _kis_more(value):
                 if a==b:raise ProviderError('KSD single day truncated')
                 middle=a+pd.Timedelta(days=(b-a).days//2)
                 return interval(a,middle)+interval(middle+pd.Timedelta(days=1),b)
