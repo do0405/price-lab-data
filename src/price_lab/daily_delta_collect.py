@@ -51,7 +51,10 @@ def _asset_records(frame):
         stamps=pd.to_datetime(frame.observed_at,utc=True,errors='raise',format='mixed')
         latest=stamps.groupby([frame.market,frame.symbol]).transform('max')
         frame=frame[latest.isna() | stamps.eq(latest)]
-    return _native(frame.drop_duplicates(['market','symbol'],keep='last')[metadata_columns(frame,ASSET_COLUMNS,ASSET_METADATA)].to_dict('records'))
+    projected=frame[metadata_columns(frame,ASSET_COLUMNS,ASSET_METADATA)].drop_duplicates()
+    if projected.duplicated(['market','symbol']).any():
+        raise ValueError('Conflicting asset observations at the same snapshot')
+    return _native(projected.to_dict('records'))
 
 
 def _part(batch,market,days,action_start):
@@ -75,7 +78,8 @@ def _part(batch,market,days,action_start):
     for symbol in BENCHMARKS[market]:
         benchmark=frame[frame.symbol==symbol]
         if set(benchmark.session_date)!=expected:raise ValueError('Incomplete required benchmark bars')
-        if ((benchmark[['open','low','close']]<=0).any().any()
+        if (benchmark[['open','high','low','close']].isna().any().any()
+                or (benchmark[['open','low','close']]<=0).any().any()
                 or (benchmark.high<benchmark[['open','low','close']].max(axis=1)).any()
                 or (benchmark.low>benchmark[['open','close']].min(axis=1)).any()):
             raise ValueError('Invalid required benchmark OHLC')

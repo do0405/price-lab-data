@@ -291,8 +291,14 @@ def _process(state,task,body,metadata):
         payload=json.loads(body);rows=payload.get('OutBlock_1') if isinstance(payload,dict) else None
         if not isinstance(rows,list) or not rows or any(not isinstance(r,dict) for r in rows):raise ValueError('KRX response contract')
         required={'BAS_DD','MKTCAP','LIST_SHRS','TDD_CLSPRC'} if task['kind']=='daily' else {'ISU_SRT_CD','LIST_DD','SECUGRP_NM'}
+        symbols=set()
         for row in rows:
             if not required<=set(row):raise ValueError('KRX response kind mismatch')
+            symbol=row.get('ISU_SRT_CD') if task['kind']=='master' else row.get('ISU_CD',row.get('ISU_SRT_CD'))
+            if not isinstance(symbol,str) or not re.fullmatch('[0-9A-Z]{6}',symbol) or symbol in symbols:
+                raise ValueError('Missing, invalid or duplicate KRX response symbol')
+            symbols.add(symbol)
+            if task['kind']=='daily' and not row.get('BAS_DD'):raise ValueError('Missing KRX response date')
             if row.get('BAS_DD') and str(day(row['BAS_DD']))!=task['requested_date']:raise ValueError('KRX response date mismatch')
             boards={str(row[k]).strip() for k in ('MKT_NM','MKT_TP_NM') if row.get(k)}
             if boards!={task['board']}:raise ValueError('KRX response board mismatch')

@@ -173,7 +173,13 @@ def validate_payload(payload):
                 number=row[name]
                 if number is None and name in ('vwap','reference_previous_close'):continue
                 if type(number) not in (int,float) or not math.isfinite(number) or number<0:raise ValueError('Invalid raw bar number')
-            if not isinstance(row['currency'],str) or not isinstance(row['source'],str):raise ValueError('Invalid raw bar source/currency')
+            if not isinstance(row['currency'],str) or not isinstance(row['source'],str) or not row['source'].strip():
+                raise ValueError('Invalid raw bar source/currency')
+            base,separator,quote=row['symbol'].partition('/')
+            if market=='crypto' and (not separator or not base or not quote or '/' in quote):
+                raise ValueError('Invalid crypto pair')
+            if row['currency']!={'us':'USD','kr':'KRW','crypto':quote}[market]:
+                raise ValueError('Raw bar currency does not match market or pair')
             if 'is_supplement' in row and type(row['is_supplement']) is not bool:raise ValueError('Invalid supplement lineage')
         if covered!=set(days):raise ValueError('Missing completed session bars')
         if market=='us' and 'us_identity_checked' in part['provenance']:

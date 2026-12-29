@@ -27,6 +27,16 @@ def only(q,provider,tasks):
     return q
 
 
+def test_bad_daily_key_stays_pending():
+    task=sources().krx_task('KOSPI','daily','2024-01-15')
+    queue=only(state(),'krx',[task])
+    row=raw_reference(task)['OutBlock_1'][0]
+    for rows in ([row,dict(row,MKTCAP='1')],[dict(row,BAS_DD='')],[dict(row,ISU_CD='')]):
+        result=module().collect_batch(queue,fetch=lambda t:{'OutBlock_1':rows},reserve=grant,
+                                      now=NOW,max_requests=1,reservation_id='bad')
+        assert not result['records'] and task in result['state']['pending']['krx']
+
+
 def raw_reference(task):
     return {'OutBlock_1':[{'BAS_DD':task['requested_date'].replace('-',''),'ISU_SRT_CD':'000001','MKT_NM':task['board'],
         'LIST_DD':'20000101','SECUGRP_NM':'주권','MKTCAP':'1000000','LIST_SHRS':'100','TDD_CLSPRC':'10000'}]}

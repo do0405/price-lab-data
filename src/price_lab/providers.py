@@ -81,7 +81,11 @@ def completed_sessions(market,start,now=None,close_delay_minutes=None):
     if close_delay_minutes is None:close_delay_minutes=0 if market=='kr' else 15
     closes=pd.to_datetime(schedule['close'],utc=True)+pd.Timedelta(minutes=close_delay_minutes)
     labels=pd.DatetimeIndex(schedule.index).tz_localize(None).normalize()
-    return list(labels[(labels>=first)&(closes<=instant).to_numpy()])
+    days=list(labels[(labels>=first)&(closes<=instant).to_numpy()])
+    if market=='kr':
+        from .positioning_sources import kr_open_day
+        days=[d for d in days if kr_open_day(d.date())]
+    return days
 
 
 class HttpClient:

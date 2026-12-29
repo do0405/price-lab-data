@@ -98,6 +98,14 @@ def test_repeated_pages_preserve_complete_observation_but_reject_conflicts(monke
         c._part(batch,'us',days,days[0])
 
 
+def test_ambiguous_snapshot_is_not_resolved_by_order():
+    from price_lab.daily_delta_collect import _asset_records
+    row=dict(market='kr',symbol='000001',name='A',exchange='KOSPI')
+    assert _asset_records(pd.DataFrame([row,row]))==[row]
+    with pytest.raises(ValueError,match='Conflicting asset'):
+        _asset_records(pd.DataFrame([row,dict(row,name='B')]))
+
+
 def test_asset_snapshot_order_does_not_restore_retired_id(monkeypatch):
     c=calendar(monkeypatch)
     row=dict(market='us',symbol='A',name='A',exchange='NYSE',active_at_collection=True)

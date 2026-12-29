@@ -20,6 +20,15 @@ def payload():
                 bootstrap_anchor_sha256='a'*64,collected_at='2024-01-05T20:00:00Z',state=state,parts=parts,reference_raw=[])
 
 
+@pytest.mark.parametrize('index,wrong',[(0,'KRW'),(1,'USD'),(2,'USDT')])
+def test_mismatched_quote_unit(index,wrong):
+    from price_lab.daily_delta_codec import validate_payload
+    raw=payload()
+    raw['parts'][index]['bars'][0]['currency']=wrong
+    with pytest.raises(ValueError,match='currency'):
+        validate_payload(raw)
+
+
 def test_authenticated_package_roundtrip_and_canonical_digest(tmp_path):
     from price_lab import daily_delta_codec as c
     original=payload();path=tmp_path/'daily.pldelta';result=c.seal_package(original,path,b'x'*32)

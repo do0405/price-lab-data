@@ -185,7 +185,9 @@ def bootstrap(config_path,now=None):
     targets=_config_targets(config)
     if any(t['snapshot_date']>through for t in targets):raise ValueError('Future research snapshot target')
     if not isinstance(config['ciks'],list) or len(config['ciks'])>50000 or any(not isinstance(c,str) or not re.fullmatch('[0-9]{10}',c) for c in config['ciks']): raise ValueError('Official CIK seed required')
-    kr=[str(x.date()) for x in xcals.get_calendar('XKRX',start='2010-01-01',end=through).sessions]
+    from .positioning_sources import kr_open_day
+    kr=[str(x.date()) for x in xcals.get_calendar('XKRX',start='2010-01-01',end=through).sessions
+        if kr_open_day(x.date())]
     us=[str(x.date()) for x in xcals.get_calendar('XNYS',start='2010-01-01',end=through).sessions]
     months={d[:7]:d for d in us if d[:7]<through[:7]}
     return dict(through=through,kr_sessions=kr,us_month_ends=list(months.values()),

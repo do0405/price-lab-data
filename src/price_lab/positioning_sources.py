@@ -38,6 +38,19 @@ def us_open_day(day):
     """Request expectation only; a closed session is never a zero observation."""
     if isinstance(day,str):day=date.fromisoformat(day)
     return day in _us_sessions(day.year)
+@lru_cache(maxsize=32)
+def _kr_sessions(year):
+    import exchange_calendars as calendars
+    calendar=calendars.get_calendar('XKRX',start=f'{year}-01-01',end=f'{year}-12-31')
+    # KRX special closures missing in older exchange_calendars releases.
+    return frozenset(x.date() for x in calendar.sessions if x.year==year)-{date(2026,6,3),date(2026,7,17)}
+
+
+def kr_open_day(day):
+    if isinstance(day,str):day=date.fromisoformat(day)
+    return day in _kr_sessions(day.year)
+
+
 TABLE = 'market_positioning_observations'
 COVERAGE='market_positioning_coverage'
 COVERAGE_SCHEMA=[(x,'VARCHAR') for x in ('observation_id','source_id','dataset','instrument','requested_start','requested_end','target_start',
